@@ -15,6 +15,9 @@ import androidx.camera.view.PreviewView
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
@@ -37,6 +40,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -57,6 +61,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -723,12 +728,19 @@ fun SilentLoginStatusPill(
         label = "silentPillBg"
     )
 
+    val cornerShape = if (state is SilentLoginState.Success) {
+        RoundedCornerShape(22.dp)
+    } else {
+        RoundedCornerShape(28.dp)
+    }
+
     Surface(
         modifier = modifier
             .widthIn(min = 240.dp, max = 380.dp)
-            .border(1.5.dp, borderColor, RoundedCornerShape(28.dp))
+            .clip(cornerShape)
+            .border(1.5.dp, borderColor, cornerShape)
             .testTag("silent_login_status_pill"),
-        shape = RoundedCornerShape(28.dp),
+        shape = cornerShape,
         color = containerColor,
         shadowElevation = 12.dp,
         tonalElevation = 10.dp
@@ -752,7 +764,7 @@ fun SilentLoginStatusPill(
                         )
                         Column(modifier = Modifier.weight(1f, fill = false)) {
                             Text(
-                                text = "⏳ جاري تسجيل الدخول صامتاً...",
+                                text = current.phaseText,
                                 style = MaterialTheme.typography.labelLarge,
                                 fontWeight = FontWeight.Bold,
                                 color = Color.White,
@@ -777,35 +789,140 @@ fun SilentLoginStatusPill(
                 }
 
                 is SilentLoginState.Success -> {
-                    Row(
-                        modifier = Modifier
-                            .clickable { onDismiss() }
-                            .padding(horizontal = 16.dp, vertical = 12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.CheckCircle,
-                            contentDescription = null,
-                            tint = EmeraldPrimary,
-                            modifier = Modifier.size(22.dp)
+                    val hasBalanceInfo =
+                        current.balanceText.isNotBlank() || current.timeLeftText.isNotBlank()
+                    val autoCloseProgress = remember(current) { Animatable(1f) }
+                    LaunchedEffect(current) {
+                        autoCloseProgress.snapTo(1f)
+                        autoCloseProgress.animateTo(
+                            targetValue = 0f,
+                            animationSpec = tween(durationMillis = 6000, easing = LinearEasing)
                         )
-                        Column(modifier = Modifier.weight(1f, fill = false)) {
-                            Text(
-                                text = "✅ تم الاتصال بالإنترنت بنجاح!",
-                                style = MaterialTheme.typography.labelLarge,
-                                fontWeight = FontWeight.Bold,
-                                color = EmeraldPrimary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            Text(
-                                text = "الكود: ${current.code}",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = Color.White.copy(alpha = 0.85f),
-                                maxLines = 1
-                            )
+                    }
+
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = 14.dp, end = 6.dp, top = 12.dp, bottom = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(34.dp)
+                                        .clip(CircleShape)
+                                        .background(EmeraldPrimary.copy(alpha = 0.16f)),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.CheckCircle,
+                                        contentDescription = null,
+                                        tint = EmeraldPrimary,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
+
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = if (hasBalanceInfo) {
+                                            "✅ تم الاتصال بالشبكة"
+                                        } else {
+                                            "✅ تم الاتصال بالشبكة بنجاح"
+                                        },
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.Bold,
+                                        color = EmeraldPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = buildString {
+                                            if (current.networkName.isNotBlank()) {
+                                                append(current.networkName)
+                                                append(" • ")
+                                            }
+                                            append("الكود: ")
+                                            append(current.code)
+                                        },
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = Color.White.copy(alpha = 0.78f),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+
+                                IconButton(
+                                    onClick = onDismiss,
+                                    modifier = Modifier
+                                        .size(48.dp)
+                                        .testTag("silent_pill_success_close")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Close,
+                                        contentDescription = "إغلاق الإشعار",
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
+
+                            if (hasBalanceInfo) {
+                                Surface(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(end = 8.dp)
+                                        .border(
+                                            1.dp,
+                                            EmeraldPrimary.copy(alpha = 0.35f),
+                                            RoundedCornerShape(14.dp)
+                                        )
+                                        .testTag("silent_pill_balance_capsule"),
+                                    shape = RoundedCornerShape(14.dp),
+                                    color = ElevatedNavyCard
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                                    ) {
+                                        if (current.balanceText.isNotBlank()) {
+                                            Text(
+                                                text = "📦 رصيدك الحالي: ${current.balanceText}",
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                fontWeight = FontWeight.Bold,
+                                                color = Color.White,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                        if (current.timeLeftText.isNotBlank()) {
+                                            Text(
+                                                text = "⏳ الصلاحية المتبقية: ${current.timeLeftText}",
+                                                style = MaterialTheme.typography.labelMedium,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = CyanSecondary,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                    }
+                                }
+                            }
                         }
+
+                        LinearProgressIndicator(
+                            progress = { autoCloseProgress.value },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(3.dp)
+                                .testTag("silent_pill_auto_dismiss_progress"),
+                            color = EmeraldPrimary,
+                            trackColor = EmeraldPrimary.copy(alpha = 0.16f)
+                        )
                     }
                 }
 

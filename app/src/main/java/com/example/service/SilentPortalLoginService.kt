@@ -2,6 +2,7 @@ package com.example.service
 
 import android.annotation.SuppressLint
 import android.app.Notification
+import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Intent
 import android.content.pm.ServiceInfo
@@ -14,6 +15,7 @@ import android.os.Message
 import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
+import android.webkit.JsResult
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
@@ -53,16 +55,22 @@ import com.example.ui.components.SilentLoginStatusPill
 import com.example.ui.theme.KartiTheme
 import com.example.utils.PermissionHelper
 import com.example.utils.WifiPortalHelper
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 
 /**
  * Background foreground-service that runs the app's existing Captive Portal WebView
- * discovery and auto-fill engine silently (hidden from view) and displays an animated
- * floating Status Pill showing progress, connection success, or the exact portal error.
+ * discovery and auto-fill engine silently (hidden from view) with a Real DOM & Response
+ * Inspector:
+ * 1) Captures window.alert dialogs and literal DOM error messages immediately after submit.
+ * 2) Monitors the page for 10 seconds if no error appears, then reloads the portal page
+ *    in the background and inspects the reloaded DOM + actual internet connectivity before
+ *    reporting true success or honest failure.
  */
 class SilentPortalLoginService :
     LifecycleService(),
@@ -85,14 +93,15 @@ class SilentPortalLoginService :
 
     private var activeCode: String = ""
     private var activeNetworkName: String = ""
-    private var initialLoginUrl: String? = null
     private var usedProbeFallback = false
     private var injectionAttempts = 0
     private var hasSubmittedCode = false
     private var isPageLoading = true
+    private var isVerificationReloading = false
+    private var reloadFinishedSignal: CompletableDeferred<String>? = null
     private var isTerminalState = false
 
-    private var evaluationJob: Job? = null
+    private var monitoringJob: Job? = null
     private var timeoutJob: Job? = null
     private var autoFinishJob: Job? = null
 
@@ -120,20 +129,26 @@ class SilentPortalLoginService :
     }
 
     private fun startLoginAttempt() {
-        evaluationJob?.cancel()
+        monitoringJob?.cancel()
         timeoutJob?.cancel()
         autoFinishJob?.cancel()
+        reloadFinishedSignal?.cancel()
+        reloadFinishedSignal = null
         mainHandler.removeCallbacksAndMessages(null)
 
-        initialLoginUrl = null
         usedProbeFallback = false
         injectionAttempts = 0
         hasSubmittedCode = false
         isPageLoading = true
+        isVerificationReloading = false
         isTerminalState = false
 
         CardDispatchCoordinator.updateSilentLoginState(
-            SilentLoginState.Connecting(activeCode, activeNetworkName)
+            SilentLoginState.Connecting(
+                code = activeCode,
+                networkName = activeNetworkName,
+                phaseText = "⏳ جاري تسجيل الدخول صامتاً..."
+            )
         )
         startSilentForeground("⏳ جاري تسجيل الدخول صامتاً بالكود $activeCode...")
 
@@ -150,7 +165,7 @@ class SilentPortalLoginService :
                     showToast = false
                 )
                 handleError(
-                    "انتهت مهلة الاتصال بالبوابة — تم نسخ الكود ($activeCode)"
+                    "⚠️ لم يتم تسجيل الدخول، يرجى التحقق من الكرت أو الشبكة"
                 )
             }
         }
@@ -261,6 +276,29 @@ class SilentPortalLoginService :
                     isPageLoading = newProgress < 100
                 }
 
+                override fun onJsAlert(
+                    view: WebView?,
+                    url: String?,
+                    message: String?,
+                    result: JsResult?
+                ): Boolean {
+                    val alertText = message?.replace(Regex("\\s+"), " ")?.trim().orEmpty()
+                    result?.confirm()
+                    if (hasSubmittedCode && alertText.isNotBlank() && !isTerminalState) {
+                        val lower = alertText.lowercase()
+                        val looksPurelyPositive = (
+                            lower.contains("تم تسجيل الدخول") ||
+                                lower.contains("تم الاتصال") ||
+                                lower.contains("logged in") ||
+                                lower.contains("success")
+                            ) && !containsNegativeHint(lower)
+                        if (!looksPurelyPositive) {
+                            handleError(alertText)
+                        }
+                    }
+                    return true
+                }
+
                 override fun onCreateWindow(
                     view: WebView?,
                     isDialog: Boolean,
@@ -289,12 +327,6 @@ class SilentPortalLoginService :
                 override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                     super.onPageStarted(view, url, favicon)
                     isPageLoading = true
-                    if (!url.isNullOrBlank() &&
-                        initialLoginUrl == null &&
-                        !WifiPortalHelper.isBalanceOrStatusUrl(url)
-                    ) {
-                        initialLoginUrl = url
-                    }
                 }
 
                 override fun onPageFinished(view: WebView?, url: String?) {
@@ -302,11 +334,19 @@ class SilentPortalLoginService :
                     isPageLoading = false
                     if (isTerminalState) return
 
+                    // Keep window.alert interceptor active on any freshly loaded page
+                    view?.evaluateJavascript(WifiPortalHelper.buildPrepareSilentSessionScript(), null)
+
+                    if (isVerificationReloading) {
+                        reloadFinishedSignal?.complete(url.orEmpty())
+                        return
+                    }
+
                     if (!hasSubmittedCode) {
                         tryInjectSilentCode(view)
-                    }
-                    if (hasSubmittedCode || (!url.isNullOrBlank() && WifiPortalHelper.isBalanceOrStatusUrl(url))) {
-                        evaluatePortalState(view, url.orEmpty())
+                    } else {
+                        // Inspect immediately after post-submit redirect/reload for any server-side error
+                        inspectForImmediateErrors(view)
                     }
                 }
 
@@ -317,6 +357,10 @@ class SilentPortalLoginService :
                 ) {
                     super.onReceivedError(view, request, error)
                     if (request?.isForMainFrame == true && !isTerminalState) {
+                        if (isVerificationReloading) {
+                            reloadFinishedSignal?.complete(view?.url.orEmpty())
+                            return
+                        }
                         if (!usedProbeFallback) {
                             usedProbeFallback = true
                             WifiPortalHelper.bindToWifiNetwork(this@SilentPortalLoginService)
@@ -381,116 +425,240 @@ class SilentPortalLoginService :
         if (injectionAttempts >= 3) return
 
         injectionAttempts++
-        val script = WifiPortalHelper.buildAutoFillAndSubmitScript(
-            code = activeCode,
-            autoClick = true
-        )
-        wv.evaluateJavascript(script) { raw ->
-            if (isTerminalState) return@evaluateJavascript
-            val cleaned = raw?.trim()?.let {
-                if (it.startsWith("\"") && it.endsWith("\"")) {
-                    runCatching { JSONObject("{\"v\":$it}").getString("v") }.getOrDefault(it)
-                } else {
-                    it
-                }
-            } ?: return@evaluateJavascript
+        // Install alert hook and capture pre-submit DOM lines first, then inject and click login
+        wv.evaluateJavascript(WifiPortalHelper.buildPrepareSilentSessionScript()) {
+            if (isTerminalState || hasSubmittedCode) return@evaluateJavascript
+            val script = WifiPortalHelper.buildAutoFillAndSubmitScript(
+                code = activeCode,
+                autoClick = true
+            )
+            wv.evaluateJavascript(script) { raw ->
+                if (isTerminalState) return@evaluateJavascript
+                val json = parseJsonFromJs(raw) ?: return@evaluateJavascript
+                val filled = json.optBoolean("filled", false)
+                val submitted = json.optBoolean("submitted", false)
 
-            val json = runCatching { JSONObject(cleaned) }.getOrNull() ?: return@evaluateJavascript
-            val filled = json.optBoolean("filled", false)
-            val submitted = json.optBoolean("submitted", false)
-
-            if (filled && submitted) {
-                hasSubmittedCode = true
-                evaluationJob?.cancel()
-                evaluationJob = lifecycleScope.launch {
-                    delay(650L)
-                    if (!isTerminalState) evaluatePortalState(wv, wv.url.orEmpty())
-                    delay(950L)
-                    if (!isTerminalState) evaluatePortalState(wv, wv.url.orEmpty())
-                    delay(1400L)
-                    if (!isTerminalState) evaluatePortalState(wv, wv.url.orEmpty())
+                if (filled && submitted) {
+                    hasSubmittedCode = true
+                    startTenSecondMonitorAndVerify(wv)
+                } else if (filled && !submitted && !isPageLoading && injectionAttempts >= 3) {
+                    CardDispatchCoordinator.copyToClipboard(
+                        this@SilentPortalLoginService,
+                        activeCode,
+                        showToast = false
+                    )
+                    handleError("تم تعبئة الكود لكن تعذر الضغط على زر الدخول تلقائياً")
+                } else if (!filled && !isPageLoading && injectionAttempts >= 3) {
+                    CardDispatchCoordinator.copyToClipboard(
+                        this@SilentPortalLoginService,
+                        activeCode,
+                        showToast = false
+                    )
+                    handleError("لم يُعثر على حقل الكرت في البوابة — تم نسخ الكود ($activeCode)")
                 }
-            } else if (filled && !submitted && !isPageLoading && injectionAttempts >= 3) {
-                CardDispatchCoordinator.copyToClipboard(
-                    this@SilentPortalLoginService,
-                    activeCode,
-                    showToast = false
-                )
-                handleError("تم تعبئة الكود لكن تعذر الضغط على زر الدخول تلقائياً")
-            } else if (!filled && !isPageLoading && injectionAttempts >= 3) {
-                CardDispatchCoordinator.copyToClipboard(
-                    this@SilentPortalLoginService,
-                    activeCode,
-                    showToast = false
-                )
-                handleError("لم يُعثر على حقل الكرت في البوابة — تم نسخ الكود ($activeCode)")
             }
         }
     }
 
-    private fun evaluatePortalState(view: WebView?, fallbackUrl: String) {
+    /**
+     * Step 1 & Step 2 of the Real DOM & Response Inspector:
+     * - Monitor DOM & window.alert every 500ms for 10 seconds to catch any immediate error verbatim.
+     * - If 10 seconds elapse without an error, trigger a background reload of the portal page
+     *   and verify actual logged-in status / internet connectivity on the reloaded page.
+     */
+    private fun startTenSecondMonitorAndVerify(wv: WebView) {
+        monitoringJob?.cancel()
+        monitoringJob = lifecycleScope.launch {
+            val totalSteps = (MONITOR_WINDOW_MS / MONITOR_POLL_INTERVAL_MS).toInt()
+            for (step in 1..totalSteps) {
+                delay(MONITOR_POLL_INTERVAL_MS)
+                if (isTerminalState) return@launch
+
+                if (step == 6) {
+                    CardDispatchCoordinator.updateSilentLoginState(
+                        SilentLoginState.Connecting(
+                            code = activeCode,
+                            networkName = activeNetworkName,
+                            phaseText = "⏳ جاري قراءة رد البوابة..."
+                        )
+                    )
+                }
+
+                inspectForImmediateErrors(wv)
+            }
+
+            if (isTerminalState) return@launch
+
+            // 10 seconds elapsed with no error -> Reload the portal page in background to confirm real state
+            isVerificationReloading = true
+            CardDispatchCoordinator.updateSilentLoginState(
+                SilentLoginState.Connecting(
+                    code = activeCode,
+                    networkName = activeNetworkName,
+                    phaseText = "🔄 جاري تحديث البوابة للتأكد من الاتصال..."
+                )
+            )
+            startSilentForeground("🔄 جاري تحديث البوابة للتأكد من الاتصال...")
+
+            val signal = CompletableDeferred<String>()
+            reloadFinishedSignal = signal
+
+            val currentUrl = wv.url.orEmpty()
+            if (currentUrl.isNotBlank() &&
+                !currentUrl.equals("about:blank", ignoreCase = true) &&
+                !currentUrl.startsWith(WifiPortalHelper.CAPTIVE_PROBE_URL, ignoreCase = true)
+            ) {
+                wv.reload()
+            } else {
+                wv.loadUrl(WifiPortalHelper.resolvePortalStartUrl(this@SilentPortalLoginService))
+            }
+
+            withTimeoutOrNull(RELOAD_WAIT_TIMEOUT_MS) {
+                signal.await()
+            }
+            // Allow post-reload scripts/tables a moment to settle
+            delay(500L)
+            if (isTerminalState) return@launch
+
+            verifyPostReloadState(wv)
+        }
+    }
+
+    private fun inspectForImmediateErrors(wv: WebView?) {
+        if (isTerminalState || isVerificationReloading || wv == null) return
+        wv.evaluateJavascript(WifiPortalHelper.buildSilentInspectorScript()) { raw ->
+            if (isTerminalState || isVerificationReloading) return@evaluateJavascript
+            val json = parseJsonFromJs(raw) ?: return@evaluateJavascript
+            val alertMessage = json.optString("alertMessage", "").trim()
+            val errorMessage = json.optString("errorMessage", "").trim()
+
+            val literalError = errorMessage.ifBlank { alertMessage }
+            if (literalError.isNotBlank()) {
+                handleError(literalError)
+            }
+        }
+    }
+
+    private suspend fun verifyPostReloadState(wv: WebView) {
         if (isTerminalState) return
-        val wv = view ?: return
-        wv.evaluateJavascript(WifiPortalHelper.buildBalancePageCheckScript()) { raw ->
-            if (isTerminalState) return@evaluateJavascript
-            val cleaned = raw?.trim()?.let {
-                if (it.startsWith("\"") && it.endsWith("\"")) {
-                    runCatching { JSONObject("{\"v\":$it}").getString("v") }.getOrDefault(it)
-                } else {
-                    it
-                }
-            } ?: return@evaluateJavascript
 
-            val json = runCatching { JSONObject(cleaned) }.getOrNull() ?: return@evaluateJavascript
-            val hasLoginInput = json.optBoolean("hasLoginInput", true)
-            val hasBalanceKeywords = json.optBoolean("hasBalanceKeywords", false)
-            val hasErrorKeywords = json.optBoolean("hasErrorKeywords", false)
-            val extractedError = json.optString("errorMessage", "").trim()
-            val pageUrl = json.optString("url", fallbackUrl)
+        val inspectorSignal = CompletableDeferred<JSONObject?>()
+        wv.evaluateJavascript(WifiPortalHelper.buildSilentInspectorScript()) { raw ->
+            inspectorSignal.complete(parseJsonFromJs(raw))
+        }
+        val json = withTimeoutOrNull(3_000L) { inspectorSignal.await() }
+        if (isTerminalState) return
 
-            if (hasErrorKeywords && hasLoginInput && hasSubmittedCode) {
-                val errorText = extractedError.ifBlank {
-                    "لم يتم قبول الكود — تأكد من الرقم أو الرصيد"
-                }
-                handleError(errorText)
-                return@evaluateJavascript
-            }
+        val hasLoginInput = json?.optBoolean("hasLoginInput", true) ?: true
+        val hasLogoutButton = json?.optBoolean("hasLogoutButton", false) ?: false
+        val hasBalanceKeywords = json?.optBoolean("hasBalanceKeywords", false) ?: false
+        val hasErrorKeywords = json?.optBoolean("hasErrorKeywords", false) ?: false
+        val errorMessage = json?.optString("errorMessage", "")?.trim().orEmpty()
+        val alertMessage = json?.optString("alertMessage", "")?.trim().orEmpty()
+        val statusDetails = json?.optString("statusDetails", "")?.trim().orEmpty()
+        val remainingBalanceRaw = json?.optString("remainingBalanceRaw", "")?.trim().orEmpty()
+        val remainingTimeRaw = json?.optString("remainingTimeRaw", "")?.trim().orEmpty()
+        val balanceText = WifiPortalHelper.formatExtractedBalance(remainingBalanceRaw)
+        val timeLeftText = WifiPortalHelper.formatExtractedTimeLeft(remainingTimeRaw)
+        val pageUrl = json?.optString("url", wv.url.orEmpty()).orEmpty()
 
-            val urlLooksLikeStatus = WifiPortalHelper.isBalanceOrStatusUrl(pageUrl)
-            val transitionedAwayFromLogin = hasSubmittedCode && !hasLoginInput && !hasErrorKeywords &&
-                (hasBalanceKeywords || urlLooksLikeStatus ||
-                    (!initialLoginUrl.isNullOrBlank() && !pageUrl.equals(initialLoginUrl, ignoreCase = true)))
+        val literalError = errorMessage.ifBlank { alertMessage }
+        if (literalError.isNotBlank()) {
+            handleError(literalError)
+            return
+        }
 
-            if (urlLooksLikeStatus || transitionedAwayFromLogin) {
-                handleSuccess()
-            }
+        if (hasErrorKeywords) {
+            handleError("⚠️ لم يتم تسجيل الدخول، يرجى التحقق من الكرت أو الشبكة")
+            return
+        }
+
+        val urlLooksLikeStatus = WifiPortalHelper.isBalanceOrStatusUrl(pageUrl)
+        val hasStatusPageDom = hasLogoutButton || hasBalanceKeywords || statusDetails.isNotBlank()
+
+        if (hasLoginInput && !hasLogoutButton) {
+            // Reloaded page is still asking for voucher code login
+            handleError("⚠️ لم يتم تسجيل الدخول، يرجى التحقق من الكرت أو الشبكة")
+            return
+        }
+
+        val realInternetConfirmed = WifiPortalHelper.checkRealInternetAccess(this)
+        if (isTerminalState) return
+
+        if ((urlLooksLikeStatus || hasStatusPageDom || realInternetConfirmed) && !hasLoginInput) {
+            handleSuccess(
+                balanceText = balanceText,
+                timeLeftText = timeLeftText,
+                statusDetails = statusDetails
+            )
+        } else {
+            handleError("⚠️ لم يتم تسجيل الدخول، يرجى التحقق من الكرت أو الشبكة")
         }
     }
 
-    private fun handleSuccess() {
+    private fun handleSuccess(
+        balanceText: String,
+        timeLeftText: String,
+        statusDetails: String
+    ) {
         if (isTerminalState) return
         isTerminalState = true
         timeoutJob?.cancel()
-        evaluationJob?.cancel()
+        monitoringJob?.cancel()
+
+        val hasBalanceInfo = balanceText.isNotBlank() || timeLeftText.isNotBlank()
+        val successTitle = if (hasBalanceInfo) {
+            "✅ تم الاتصال بالشبكة"
+        } else {
+            "✅ تم الاتصال بالشبكة بنجاح"
+        }
 
         CardDispatchCoordinator.markPortalLoginSuccess(this, activeCode)
         CardDispatchCoordinator.updateSilentLoginState(
-            SilentLoginState.Success(activeCode, activeNetworkName)
+            SilentLoginState.Success(
+                code = activeCode,
+                networkName = activeNetworkName,
+                balanceText = balanceText,
+                timeLeftText = timeLeftText,
+                statusDetails = statusDetails
+            )
         )
         stopService(Intent(this, OverlayBubbleService::class.java))
-        startSilentForeground("✅ تم الاتصال بالإنترنت بنجاح!")
+        startSilentForeground(successTitle)
+        postExpandedSuccessNotification(
+            title = successTitle,
+            balanceText = balanceText,
+            timeLeftText = timeLeftText
+        )
 
         lifecycleScope.launch {
             val app = applicationContext as? KartiApplication
+            app?.settingsDataStore?.saveLastBalanceInfo(
+                balanceText = balanceText,
+                timeLeftText = timeLeftText,
+                networkName = activeNetworkName,
+                cardCode = activeCode
+            )
             val vibrate = app?.settingsDataStore?.settingsFlow?.first()?.vibrationEnabled ?: true
             if (vibrate) {
                 PermissionHelper.triggerSuccessVibration(this@SilentPortalLoginService)
             }
             if (!PermissionHelper.isOverlayGranted(this@SilentPortalLoginService)) {
+                val toastMsg = buildString {
+                    append(successTitle)
+                    if (balanceText.isNotBlank()) {
+                        append("\n📦 رصيدك الحالي: ")
+                        append(balanceText)
+                    }
+                    if (timeLeftText.isNotBlank()) {
+                        append("\n⏳ الصلاحية المتبقية: ")
+                        append(timeLeftText)
+                    }
+                }
                 Toast.makeText(
                     this@SilentPortalLoginService,
-                    "✅ تم الاتصال بالإنترنت بنجاح!",
-                    Toast.LENGTH_SHORT
+                    toastMsg,
+                    Toast.LENGTH_LONG
                 ).show()
             }
             autoFinishJob?.cancel()
@@ -502,11 +670,78 @@ class SilentPortalLoginService :
         }
     }
 
+    private fun postExpandedSuccessNotification(
+        title: String,
+        balanceText: String,
+        timeLeftText: String
+    ) {
+        if (!PermissionHelper.isNotificationGranted(this)) return
+        val notificationManager = getSystemService(NotificationManager::class.java) ?: return
+
+        val openAppIntent = PendingIntent.getActivity(
+            this,
+            215,
+            Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            },
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+
+        val summaryLine = when {
+            balanceText.isNotBlank() -> "📦 رصيدك الحالي: $balanceText"
+            timeLeftText.isNotBlank() -> "⏳ الصلاحية المتبقية: $timeLeftText"
+            else -> "الكود: $activeCode"
+        }
+
+        val expandedBody = buildString {
+            if (balanceText.isNotBlank()) {
+                append("📦 رصيدك الحالي: ")
+                append(balanceText)
+            }
+            if (timeLeftText.isNotBlank()) {
+                if (isNotEmpty()) append('\n')
+                append("⏳ الصلاحية المتبقية: ")
+                append(timeLeftText)
+            }
+            if (activeNetworkName.isNotBlank()) {
+                if (isNotEmpty()) append('\n')
+                append("الشبكة: ")
+                append(activeNetworkName)
+            }
+            if (isEmpty()) {
+                append("تم تأكيد الاتصال بالإنترنت بالكود: ")
+                append(activeCode)
+            } else {
+                append('\n')
+                append("الكود: ")
+                append(activeCode)
+            }
+        }
+
+        val notification = NotificationCompat.Builder(this, KartiApplication.CHANNEL_PORTAL_ALERT)
+            .setSmallIcon(R.mipmap.ic_launcher_round)
+            .setContentTitle(title)
+            .setContentText(summaryLine)
+            .setStyle(
+                NotificationCompat.BigTextStyle()
+                    .setBigContentTitle(title)
+                    .bigText(expandedBody)
+            )
+            .setContentIntent(openAppIntent)
+            .setAutoCancel(true)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .build()
+
+        runCatching {
+            notificationManager.notify(RESULT_NOTIFICATION_ID, notification)
+        }
+    }
+
     private fun handleError(message: String) {
         if (isTerminalState) return
         isTerminalState = true
         timeoutJob?.cancel()
-        evaluationJob?.cancel()
+        monitoringJob?.cancel()
 
         CardDispatchCoordinator.updateSilentLoginState(
             SilentLoginState.Error(code = activeCode, message = message)
@@ -525,6 +760,25 @@ class SilentPortalLoginService :
         }
     }
 
+    private fun parseJsonFromJs(raw: String?): JSONObject? {
+        val cleaned = raw?.trim()?.let {
+            if (it.startsWith("\"") && it.endsWith("\"")) {
+                runCatching { JSONObject("{\"v\":$it}").getString("v") }.getOrDefault(it)
+            } else {
+                it
+            }
+        } ?: return null
+        return runCatching { JSONObject(cleaned) }.getOrNull()
+    }
+
+    private fun containsNegativeHint(lower: String): Boolean {
+        return listOf(
+            "خطأ", "خاطئ", "غير صحيح", "منتهي", "انتهى", "انتهت", "نفذ", "نفاد",
+            "مستخدم", "محظور", "معطل", "فشل", "error", "invalid", "expired", "wrong",
+            "failed", "limit", "already", "denied", "not found"
+        ).any { lower.contains(it) }
+    }
+
     private fun destroyHiddenWebViewOnly() {
         webView?.let { wv ->
             runCatching {
@@ -541,8 +795,9 @@ class SilentPortalLoginService :
 
     override fun onDestroy() {
         timeoutJob?.cancel()
-        evaluationJob?.cancel()
+        monitoringJob?.cancel()
         autoFinishJob?.cancel()
+        reloadFinishedSignal?.cancel()
         mainHandler.removeCallbacksAndMessages(null)
         destroyHiddenWebViewOnly()
         statusPillView?.let { pill ->
@@ -558,8 +813,12 @@ class SilentPortalLoginService :
         const val EXTRA_CARD_CODE = "extra_card_code"
         const val EXTRA_NETWORK_NAME = "extra_network_name"
         private const val NOTIFICATION_ID = 4003
-        private const val LOGIN_TIMEOUT_MS = 18_000L
-        private const val SUCCESS_DISMISS_DELAY_MS = 3_200L
-        private const val ERROR_DISMISS_DELAY_MS = 5_500L
+        private const val RESULT_NOTIFICATION_ID = 4004
+        private const val MONITOR_WINDOW_MS = 10_000L
+        private const val MONITOR_POLL_INTERVAL_MS = 500L
+        private const val RELOAD_WAIT_TIMEOUT_MS = 6_000L
+        private const val LOGIN_TIMEOUT_MS = 32_000L
+        private const val SUCCESS_DISMISS_DELAY_MS = 6_000L
+        private const val ERROR_DISMISS_DELAY_MS = 6_000L
     }
 }

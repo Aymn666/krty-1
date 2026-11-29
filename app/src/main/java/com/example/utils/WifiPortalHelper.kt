@@ -5,6 +5,13 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.os.Build
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.net.HttpURLConnection
+import java.net.URL
+import java.util.Locale
+import kotlin.math.abs
+import kotlin.math.roundToLong
 
 object WifiPortalHelper {
 
@@ -388,5 +395,559 @@ object WifiPortalHelper {
                 }
             })();
         """.trimIndent()
+    }
+
+    /**
+     * Installs a non-blocking window.alert interceptor and snapshots visible page lines
+     * prior to submitting the voucher code so post-submit DOM changes can be identified cleanly.
+     */
+    fun buildPrepareSilentSessionScript(): String {
+        return """
+            (function() {
+                try {
+                    if (!window.__kartiAlertHooked) {
+                        window.__kartiAlertHooked = true;
+                        window.__kartiLastAlert = '';
+                        var originalAlert = window.alert;
+                        window.alert = function(message) {
+                            try {
+                                window.__kartiLastAlert = String(message == null ? '' : message).replace(/\s+/g, ' ').trim();
+                            } catch (e) {}
+                            if (typeof originalAlert === 'function') {
+                                try {
+                                    return originalAlert.call(window, message);
+                                } catch (e) {}
+                            }
+                        };
+                    }
+                    var snap = {};
+                    var rawText = (document.body && document.body.innerText) ? document.body.innerText : '';
+                    var lines = rawText.split(/\n+/);
+                    for (var i = 0; i < lines.length; i++) {
+                        var ln = lines[i].replace(/\s+/g, ' ').trim();
+                        if (ln.length >= 3 && ln.length <= 220) {
+                            snap[ln] = true;
+                        }
+                    }
+                    window.__kartiPreSubmitLines = snap;
+                    window.__kartiSessionPrepared = true;
+                    return 'ok';
+                } catch (e) {
+                    return 'err';
+                }
+            })();
+        """.trimIndent()
+    }
+
+    /**
+     * Real DOM & Response Inspector used during silent portal login and after the 10-second reload check.
+     * Detects window.alert captures, literal DOM error messages (error/alert/msg/notice classes,
+     * red-styled text, form-adjacent errors), logout controls, balance/status tables, and extracted
+     * remaining balance or time details.
+     */
+    fun buildSilentInspectorScript(): String {
+        return """
+            (function() {
+                try {
+                    var url = (window.location.href || '').toLowerCase();
+                    var bodyText = (document.body && document.body.innerText ? document.body.innerText : '');
+                    var bodyLower = bodyText.toLowerCase();
+                    var preSnap = window.__kartiPreSubmitLines || null;
+                    var alertMessage = (window.__kartiLastAlert || '').replace(/\s+/g, ' ').trim();
+
+                    function isVisible(el) {
+                        if (!el) return false;
+                        try {
+                            if (el.closest && el.closest('marquee')) return false;
+                            var style = window.getComputedStyle(el);
+                            if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
+                            var rect = el.getBoundingClientRect();
+                            return rect.width > 0 && rect.height > 0;
+                        } catch (e) {
+                            return false;
+                        }
+                    }
+
+                    function isReddishColor(el) {
+                        try {
+                            var color = window.getComputedStyle(el).color || '';
+                            var match = color.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/);
+                            if (!match) return false;
+                            var r = parseInt(match[1], 10);
+                            var g = parseInt(match[2], 10);
+                            var b = parseInt(match[3], 10);
+                            return r >= 165 && g <= 105 && b <= 105;
+                        } catch (e) {
+                            return false;
+                        }
+                    }
+
+                    var inputs = document.querySelectorAll('input');
+                    var hasLoginInput = false;
+                    var firstLoginInput = null;
+                    for (var i = 0; i < inputs.length; i++) {
+                        var el = inputs[i];
+                        var t = (el.type || 'text').toLowerCase();
+                        if (t === 'hidden' || t === 'submit' || t === 'button' || t === 'checkbox' || t === 'radio' || t === 'reset' || t === 'file') continue;
+                        if (el.disabled || !isVisible(el)) continue;
+                        var meta = ((el.placeholder || '') + ' ' + (el.name || '') + ' ' + (el.id || '')).toLowerCase();
+                        if (meta.indexOf('search') !== -1 || meta.indexOf('بحث') !== -1) continue;
+                        hasLoginInput = true;
+                        if (!firstLoginInput) firstLoginInput = el;
+                    }
+
+                    var logoutWords = [
+                        'تسجيل الخروج', 'تسجيل خروج', 'خروج', 'قطع الاتصال', 'إنهاء الجلسة', 'انهاء الجلسة',
+                        'logout', 'log out', 'logoff', 'sign out', 'disconnect'
+                    ];
+                    var hasLogoutButton = false;
+                    var actionNodes = document.querySelectorAll('a, button, input[type="submit"], input[type="button"], [role="button"]');
+                    for (var a = 0; a < actionNodes.length; a++) {
+                        var act = actionNodes[a];
+                        if (!isVisible(act)) continue;
+                        var actText = ((act.innerText || '') + ' ' + (act.textContent || '') + ' ' + (act.value || '') + ' ' + (act.getAttribute('aria-label') || '')).trim().toLowerCase();
+                        if (!actText) continue;
+                        if (logoutWords.some(function(w) { return actText.indexOf(w) !== -1; })) {
+                            hasLogoutButton = true;
+                            break;
+                        }
+                    }
+
+                    var balanceWords = [
+                        'الرصيد', 'الوقت المتبقي', 'المتبقي', 'الصلاحية', 'البيانات', 'الحجم المتبقي',
+                        'التحميل', 'التنزيل', 'تسجيل الخروج', 'قطع الاتصال', 'تم تسجيل الدخول', 'مرحباً بك',
+                        'status', 'uptime', 'time left', 'bytes', 'remaining', 'logout', 'welcome', 'logged in'
+                    ];
+                    var hasBalanceKeywords = balanceWords.some(function(w) { return bodyLower.indexOf(w) !== -1; });
+
+                    var errorWords = [
+                        'غير صحيح', 'خاطئ', 'خطأ', 'منتهي', 'منتهية', 'انتهى', 'انتهت', 'نفاد', 'نفذ', 'نفذت',
+                        'لا يوجد رصيد', 'مستنفد', 'مستخدم في', 'مستخدم حاليا', 'مستخدم حالياً', 'تم استخدام',
+                        'جهاز آخر', 'جهاز اخر', 'محظور', 'موقوف', 'معطل', 'غير صالح', 'غير موجود', 'فشل',
+                        'مرفوض', 'تجاوزت', 'الحد الأقصى', 'الحد الاقصى', 'اسم المستخدم', 'كلمة المرور',
+                        'تحقق من', 'تأكد من', 'انتهت صلاحية', 'رصيدك', 'عذرا', 'عذراً', 'لا يمكنك',
+                        'invalid', 'expired', 'wrong', 'failed', 'error', 'no more', 'limit reached',
+                        'uptime limit', 'limit', 'credit', 'already', 'another device', 'simultaneous',
+                        'disabled', 'not found', 'denied', 'blocked', 'incorrect', 'cannot'
+                    ];
+
+                    var errorMessage = '';
+                    if (alertMessage) {
+                        errorMessage = alertMessage;
+                    }
+
+                    function isCleanErrorCandidate(txt) {
+                        if (!txt || txt.length < 3 || txt.length > 220) return false;
+                        var low = txt.toLowerCase();
+                        if (low === 'error' || low === 'خطأ' || low === 'تنبيه') return false;
+                        if (low.indexOf('أدخل رقم الكرت') === 0 || low.indexOf('ادخل رقم الكرت') === 0) return false;
+                        return true;
+                    }
+
+                    var prioritySelectors = [
+                        '.error', '.err', '.alert-danger', '.alert-error', '#error', '#err',
+                        '[class*="error"]', '[class*="err"]', '[id*="error"]', '[id*="err"]',
+                        '.alert', '.msg', '.message', '.notice', '.warning', '.fail', '.failed',
+                        '#msg', '#message', '#notice', '#alert',
+                        '[class*="alert"]', '[class*="msg"]', '[class*="notice"]', '[class*="warn"]', '[class*="fail"]',
+                        '[id*="msg"]', '[id*="notice"]', '[id*="alert"]',
+                        'font[color="red"]', 'font[color="#ff0000"]', '[style*="color:red"]', '[style*="color: red"]'
+                    ];
+
+                    if (!errorMessage) {
+                        for (var s = 0; s < prioritySelectors.length && !errorMessage; s++) {
+                            var nodes = document.querySelectorAll(prioritySelectors[s]);
+                            var bestCandidate = '';
+                            for (var n = 0; n < nodes.length; n++) {
+                                var node = nodes[n];
+                                if (!isVisible(node)) continue;
+                                var tag = (node.tagName || '').toUpperCase();
+                                if (tag === 'INPUT' || tag === 'BUTTON' || tag === 'SCRIPT' || tag === 'STYLE') continue;
+                                var txt = (node.innerText || '').replace(/\s+/g, ' ').trim();
+                                if (!isCleanErrorCandidate(txt)) continue;
+                                var low = txt.toLowerCase();
+                                var matchesErrorWord = errorWords.some(function(w) { return low.indexOf(w) !== -1; });
+                                var isNewSinceSubmit = preSnap ? !preSnap[txt] : false;
+                                var isExplicitRedOrError = isReddishColor(node) || s <= 9;
+                                if (matchesErrorWord || (isNewSinceSubmit && isExplicitRedOrError)) {
+                                    if (!bestCandidate || txt.length < bestCandidate.length) {
+                                        bestCandidate = txt;
+                                    }
+                                }
+                            }
+                            if (bestCandidate) {
+                                errorMessage = bestCandidate;
+                            }
+                        }
+                    }
+
+                    // Check elements near the login input (above/below inside parent/form) or reddish DOM text
+                    if (!errorMessage) {
+                        var extraContainers = [];
+                        if (firstLoginInput) {
+                            var scopeRoot = firstLoginInput.form || firstLoginInput.parentElement;
+                            if (scopeRoot && scopeRoot.parentElement) {
+                                scopeRoot = scopeRoot.parentElement;
+                            }
+                            if (scopeRoot) {
+                                extraContainers = scopeRoot.querySelectorAll('p, div, span, font, b, strong, label, small, li');
+                            }
+                        }
+                        var checkLists = [extraContainers, document.querySelectorAll('p, span, font, b, strong, h1, h2, h3, h4, div, td, li')];
+                        for (var cl = 0; cl < checkLists.length && !errorMessage; cl++) {
+                            var list = checkLists[cl];
+                            for (var k = 0; k < list.length; k++) {
+                                var elNode = list[k];
+                                if (!isVisible(elNode)) continue;
+                                var tName = (elNode.tagName || '').toUpperCase();
+                                if (tName === 'INPUT' || tName === 'BUTTON' || tName === 'A') continue;
+                                var txtVal = (elNode.innerText || '').replace(/\s+/g, ' ').trim();
+                                if (!isCleanErrorCandidate(txtVal)) continue;
+                                var lowVal = txtVal.toLowerCase();
+                                var hasErrKw = errorWords.some(function(w) { return lowVal.indexOf(w) !== -1; });
+                                var isRed = isReddishColor(elNode);
+                                var isNewText = preSnap ? !preSnap[txtVal] : false;
+                                if ((hasErrKw && (isNewText || !preSnap || isRed)) || (isRed && isNewText && txtVal.length >= 6)) {
+                                    if (!errorMessage || txtVal.length < errorMessage.length) {
+                                        errorMessage = txtVal;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Final line-by-line scan fallback
+                    if (!errorMessage && bodyText) {
+                        var lines = bodyText.split(/\n+/);
+                        for (var l = 0; l < lines.length; l++) {
+                            var ln = lines[l].replace(/\s+/g, ' ').trim();
+                            if (!isCleanErrorCandidate(ln)) continue;
+                            if (preSnap && preSnap[ln]) continue;
+                            var lowLn = ln.toLowerCase();
+                            if (errorWords.some(function(w) { return lowLn.indexOf(w) !== -1; })) {
+                                errorMessage = ln;
+                                break;
+                            }
+                        }
+                    }
+
+                    var hasErrorKeywords = !!errorMessage || errorWords.some(function(w) { return bodyLower.indexOf(w) !== -1; });
+
+                    // Smart Balance & Remaining Time Extractor
+                    var remainingBalanceRaw = '';
+                    var remainingTimeRaw = '';
+                    var unitPattern = /([\d\u0660-\u0669]+(?:[.,\u066B\u066C][\d\u0660-\u0669]+)*)\s*(جيجابايت|جيجا|غيغا|ج\.ب|ميجابايت|ميجا|م\.ب|كيلوبايت|ك\.ب|بايت|تيرابايت|تيرا|gib|mib|kib|tib|gb|mb|kb|tb|bytes?|b)(?![a-z\u0600-\u06FF])/i;
+                    var timePattern = /(\d+\s*[wdhms](?:\s*\d+\s*[wdhms])*|\d+\s*(?:يوم|أيام|ايام|ساعة|ساعات|دقيقة|دقائق|أسبوع|اسبوع|اسابيع|شهر)(?:\s*(?:و)?\s*\d+\s*(?:ساعة|ساعات|دقيقة|دقائق|يوم|أيام))?|\d{1,3}:\d{2}(?::\d{2})?)/i;
+
+                    var remainBalancePriorityLabels = [
+                        'الرصيد المتبقي', 'التحميل المتبقي', 'الباقي من التحميل', 'البيانات المتبقية',
+                        'الحجم المتبقي', 'تنزيل متبقي', 'المتبقي من الباقة', 'الرصيد الحالي',
+                        'bytes left', 'bytes-in-left', 'bytes-out-left', 'remain-bytes',
+                        'quota left', 'data left', 'traffic left', 'remaining data', 'remaining'
+                    ];
+                    var remainBalanceFallbackLabels = [
+                        'الرصيد', 'المتبقي', 'remain', 'balance', 'credit'
+                    ];
+                    var usedOnlyLabels = [
+                        'المستهلك', 'المستخدم', 'تم استهلاك', 'الرفع', 'التنزيل المستخدم',
+                        'bytes-in', 'bytes-out', 'upload', 'downloaded', 'used'
+                    ];
+                    var timeLeftLabels = [
+                        'الوقت المتبقي', 'الصلاحية المتبقية', 'المدة المتبقية', 'الوقت الباقي',
+                        'صلاحية الكرت', 'مدة الصلاحية', 'الصلاحية', 'ينتهي بعد',
+                        'session-time-left', 'time-left', 'time left', 'remaining time', 'uptime left', 'validity', 'expires'
+                    ];
+
+                    function hasAnyWord(text, words) {
+                        var low = (text || '').toLowerCase();
+                        return words.some(function(w) { return low.indexOf(w) !== -1; });
+                    }
+
+                    function isUsedLabel(text) {
+                        var low = (text || '').toLowerCase();
+                        if (hasAnyWord(low, remainBalancePriorityLabels) || low.indexOf('متبق') !== -1 || low.indexOf('left') !== -1 || low.indexOf('remain') !== -1) {
+                            return false;
+                        }
+                        return hasAnyWord(low, usedOnlyLabels);
+                    }
+
+                    function extractUnitToken(text) {
+                        if (!text) return '';
+                        var m = text.match(unitPattern);
+                        return m ? m[0].replace(/\s+/g, ' ').trim() : '';
+                    }
+
+                    function extractTimeToken(text) {
+                        if (!text) return '';
+                        var low = text.toLowerCase().trim();
+                        if (!low || low === '-' || low === '--' || low === 'unlimited' || low.indexOf('غير محدود') !== -1) return '';
+                        var m = text.match(timePattern);
+                        return m ? m[0].replace(/\s+/g, ' ').trim() : '';
+                    }
+
+                    var candidatePriorityBalance = '';
+                    var candidateFallbackBalance = '';
+
+                    // Pass 1: Structured table rows <tr>
+                    var rows = document.querySelectorAll('tr');
+                    for (var rIdx = 0; rIdx < rows.length; rIdx++) {
+                        if (!isVisible(rows[rIdx])) continue;
+                        var cells = rows[rIdx].querySelectorAll('td, th');
+                        if (cells.length >= 2) {
+                            var c0 = (cells[0].innerText || '').replace(/\s+/g, ' ').trim();
+                            var c1 = (cells[1].innerText || '').replace(/\s+/g, ' ').trim();
+                            if (!c0 || !c1 || c0.length > 60 || c1.length > 60) continue;
+
+                            // Try both directions (RTL/LTR)
+                            var pairs = [[c0, c1], [c1, c0]];
+                            for (var p = 0; p < pairs.length; p++) {
+                                var lbl = pairs[p][0];
+                                var val = pairs[p][1];
+                                if (!isUsedLabel(lbl)) {
+                                    var unitTok = extractUnitToken(val);
+                                    if (unitTok) {
+                                        if (!candidatePriorityBalance && hasAnyWord(lbl, remainBalancePriorityLabels)) {
+                                            candidatePriorityBalance = unitTok;
+                                        } else if (!candidateFallbackBalance && hasAnyWord(lbl, remainBalanceFallbackLabels)) {
+                                            candidateFallbackBalance = unitTok;
+                                        }
+                                    }
+                                }
+                                if (!remainingTimeRaw && hasAnyWord(lbl, timeLeftLabels)) {
+                                    var timeTok = extractTimeToken(val);
+                                    if (timeTok) remainingTimeRaw = timeTok;
+                                }
+                            }
+                        }
+                    }
+
+                    // Pass 2: Key:Value lines and adjacent card lines in document.body.innerText
+                    if (bodyText) {
+                        var bodyLines = bodyText.split(/\n+/);
+                        for (var bl = 0; bl < bodyLines.length; bl++) {
+                            var curLine = bodyLines[bl].replace(/\s+/g, ' ').trim();
+                            if (!curLine || curLine.length > 140) continue;
+                            var nextLine = (bl + 1 < bodyLines.length) ? bodyLines[bl + 1].replace(/\s+/g, ' ').trim() : '';
+
+                            if (!isUsedLabel(curLine)) {
+                                var inlineUnit = extractUnitToken(curLine);
+                                var nextUnit = (!inlineUnit && nextLine && nextLine.length <= 45) ? extractUnitToken(nextLine) : '';
+                                var chosenUnit = inlineUnit || nextUnit;
+                                if (chosenUnit) {
+                                    if (!candidatePriorityBalance && hasAnyWord(curLine, remainBalancePriorityLabels)) {
+                                        candidatePriorityBalance = chosenUnit;
+                                    } else if (!candidateFallbackBalance && hasAnyWord(curLine, remainBalanceFallbackLabels)) {
+                                        candidateFallbackBalance = chosenUnit;
+                                    }
+                                }
+                            }
+
+                            if (!remainingTimeRaw && hasAnyWord(curLine, timeLeftLabels)) {
+                                var inlineTime = extractTimeToken(curLine);
+                                var nextTime = (!inlineTime && nextLine && nextLine.length <= 45) ? extractTimeToken(nextLine) : '';
+                                var chosenTime = inlineTime || nextTime;
+                                if (chosenTime) remainingTimeRaw = chosenTime;
+                            }
+                        }
+
+                        // Pass 3: Auto-scan for unit-bearing values when portal lacks standard label phrasing
+                        if (!candidatePriorityBalance && !candidateFallbackBalance) {
+                            for (var ul = 0; ul < bodyLines.length; ul++) {
+                                var uLine = bodyLines[ul].replace(/\s+/g, ' ').trim();
+                                if (!uLine || uLine.length > 90 || isUsedLabel(uLine)) continue;
+                                var autoTok = extractUnitToken(uLine);
+                                if (autoTok) {
+                                    candidateFallbackBalance = autoTok;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+
+                    remainingBalanceRaw = candidatePriorityBalance || candidateFallbackBalance;
+
+                    var statusParts = [];
+                    if (remainingBalanceRaw) statusParts.push('الرصيد: ' + remainingBalanceRaw);
+                    if (remainingTimeRaw) statusParts.push('الوقت المتبقي: ' + remainingTimeRaw);
+                    var statusDetails = statusParts.join(' • ');
+
+                    return JSON.stringify({
+                        hasLoginInput: hasLoginInput,
+                        hasLogoutButton: hasLogoutButton,
+                        hasBalanceKeywords: hasBalanceKeywords,
+                        hasErrorKeywords: hasErrorKeywords,
+                        errorMessage: errorMessage,
+                        alertMessage: alertMessage,
+                        remainingBalanceRaw: remainingBalanceRaw,
+                        remainingTimeRaw: remainingTimeRaw,
+                        statusDetails: statusDetails,
+                        url: url
+                    });
+                } catch (e) {
+                    return JSON.stringify({
+                        hasLoginInput: true,
+                        hasLogoutButton: false,
+                        hasBalanceKeywords: false,
+                        hasErrorKeywords: false,
+                        errorMessage: '',
+                        alertMessage: '',
+                        remainingBalanceRaw: '',
+                        remainingTimeRaw: '',
+                        statusDetails: '',
+                        url: ''
+                    });
+                }
+            })();
+        """.trimIndent()
+    }
+
+    /**
+     * Converts Arabic-Indic / Eastern Arabic digits to ASCII digits and standardizes decimal punctuation.
+     */
+    fun normalizeDigits(input: String): String {
+        val sb = StringBuilder(input.length)
+        for (ch in input) {
+            when (ch) {
+                in '٠'..'٩' -> sb.append(('0'.code + (ch.code - '٠'.code)).toChar())
+                in '۰'..'۹' -> sb.append(('0'.code + (ch.code - '۰'.code)).toChar())
+                '٫' -> sb.append('.')
+                '،' -> sb.append(',')
+                else -> sb.append(ch)
+            }
+        }
+        return sb.toString()
+    }
+
+    /**
+     * Parses raw quota/balance strings (Bytes, KB, MB, GB, KiB, MiB, GiB, ميجا, جيجا...)
+     * and formats them cleanly into user-friendly Arabic units such as "2040 ميجا" or "4.5 جيجا".
+     */
+    fun formatExtractedBalance(raw: String): String {
+        val normalized = normalizeDigits(raw).trim()
+        if (normalized.isBlank()) return ""
+
+        val regex = Regex(
+            """(\d[\d,.]*)\s*(تيرابايت|تيرا|tib|tb|جيجابايت|جيجا|غيغا|ج\.ب|gib|gb|ميجابايت|ميجا|م\.ب|mib|mb|كيلوبايت|ك\.ب|kib|kb|بايت|bytes?|b)(?![a-z\u0600-\u06FF])""",
+            RegexOption.IGNORE_CASE
+        )
+        val match = regex.find(normalized) ?: return ""
+        val numToken = match.groupValues[1].replace(",", "").trim()
+        val unitToken = match.groupValues[2].lowercase(Locale.ROOT)
+        val numericValue = numToken.toDoubleOrNull() ?: return ""
+        if (numericValue < 0.0) return ""
+
+        val (megabytes, originalTier) = when {
+            unitToken in setOf("تيرابايت", "تيرا", "tib", "tb") -> (numericValue * 1024.0 * 1024.0) to "GB"
+            unitToken in setOf("جيجابايت", "جيجا", "غيغا", "ج.ب", "gib", "gb") -> (numericValue * 1024.0) to "GB"
+            unitToken in setOf("ميجابايت", "ميجا", "م.ب", "mib", "mb") -> numericValue to "MB"
+            unitToken in setOf("كيلوبايت", "ك.ب", "kib", "kb") -> (numericValue / 1024.0) to "KB"
+            else -> (numericValue / (1024.0 * 1024.0)) to "B"
+        }
+
+        val gb = megabytes / 1024.0
+        val isCleanQuarterGb = abs(gb * 4.0 - (gb * 4.0).roundToLong()) < 0.02
+
+        return when {
+            originalTier == "GB" && megabytes >= 1024.0 -> {
+                "${formatCleanNumber(gb, maxDecimals = 2)} جيجا"
+            }
+            originalTier == "GB" && megabytes >= 1.0 -> {
+                "${formatCleanNumber(megabytes, maxDecimals = 1)} ميجا"
+            }
+            megabytes >= 3072.0 || (megabytes >= 1024.0 && isCleanQuarterGb) -> {
+                "${formatCleanNumber(gb, maxDecimals = 2)} جيجا"
+            }
+            megabytes >= 1.0 -> {
+                val decimals = if (megabytes >= 100.0) 0 else 1
+                "${formatCleanNumber(megabytes, maxDecimals = decimals)} ميجا"
+            }
+            else -> {
+                val kb = (megabytes * 1024.0).coerceAtLeast(1.0)
+                "${formatCleanNumber(kb, maxDecimals = 0)} كيلوبايت"
+            }
+        }
+    }
+
+    /**
+     * Normalizes extracted remaining validity/time strings (e.g., "10d 5h", "12 يوم", "40 ساعة", "05:30:00").
+     */
+    fun formatExtractedTimeLeft(raw: String): String {
+        val normalized = normalizeDigits(raw).replace(Regex("\\s+"), " ").trim()
+        if (normalized.isBlank()) return ""
+
+        val compactMatcher = Regex("""^(\d+\s*[wdhms]\s*)+$""", RegexOption.IGNORE_CASE)
+        if (compactMatcher.matches(normalized)) {
+            val partRegex = Regex("""(\d+)\s*([wdhms])""", RegexOption.IGNORE_CASE)
+            val parts = mutableListOf<String>()
+            for (m in partRegex.findAll(normalized)) {
+                val amount = m.groupValues[1]
+                val unit = when (m.groupValues[2].lowercase(Locale.ROOT)) {
+                    "w" -> "أسبوع"
+                    "d" -> "يوم"
+                    "h" -> "ساعة"
+                    "m" -> "دقيقة"
+                    "s" -> "ثانية"
+                    else -> ""
+                }
+                if (unit.isNotEmpty() && parts.size < 2) {
+                    parts.add("$amount $unit")
+                }
+            }
+            if (parts.isNotEmpty()) {
+                return parts.joinToString(" و ")
+            }
+        }
+        return normalized
+    }
+
+    private fun formatCleanNumber(value: Double, maxDecimals: Int): String {
+        if (maxDecimals <= 0) {
+            return value.roundToLong().toString()
+        }
+        val formatted = String.format(Locale.US, "%.${maxDecimals}f", value)
+        val trimmed = formatted.trimEnd('0').trimEnd('.')
+        return if (abs(trimmed.toDoubleOrNull() ?: 0.0) == 0.0) "0" else trimmed
+    }
+
+    /**
+     * Verifies actual end-to-end internet connectivity over the current Wi-Fi network
+     * using Google's uncached captive probe (expects HTTP 204 without redirect) and OS
+     * network validation capability.
+     */
+    suspend fun checkRealInternetAccess(context: Context): Boolean = withContext(Dispatchers.IO) {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        val wifiNetwork = findWifiNetwork(context)
+        if (cm != null && wifiNetwork != null) {
+            val caps = cm.getNetworkCapabilities(wifiNetwork)
+            if (caps != null &&
+                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) &&
+                !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL)
+            ) {
+                return@withContext true
+            }
+        }
+
+        return@withContext runCatching {
+            val probeUrl = URL(CAPTIVE_PROBE_URL)
+            val connection = (if (wifiNetwork != null) {
+                wifiNetwork.openConnection(probeUrl)
+            } else {
+                probeUrl.openConnection()
+            }) as HttpURLConnection
+
+            connection.apply {
+                instanceFollowRedirects = false
+                useCaches = false
+                connectTimeout = 3000
+                readTimeout = 3000
+                requestMethod = "GET"
+            }
+            try {
+                val code = connection.responseCode
+                code == HttpURLConnection.HTTP_NO_CONTENT
+            } finally {
+                connection.disconnect()
+            }
+        }.getOrDefault(false)
     }
 }

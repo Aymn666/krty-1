@@ -66,6 +66,7 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.R
+import com.example.data.local.KartiSettings
 import com.example.service.AutoFillStatus
 import com.example.ui.MainUiState
 import com.example.ui.theme.AmberWarning
@@ -75,6 +76,9 @@ import com.example.ui.theme.ElevatedNavyCard
 import com.example.ui.theme.EmeraldPrimary
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.theme.MidnightBg
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 @Composable
 fun HomeScreen(
@@ -229,6 +233,15 @@ fun HomeScreen(
                             Text("فتح نافذة الكاميرا العائمة فوق التطبيقات")
                         }
                     }
+                }
+            }
+
+            // Last Recorded Balance Card (only shown when portal returned balance/validity)
+            if (uiState.settings.lastBalanceText.isNotBlank() ||
+                uiState.settings.lastTimeLeftText.isNotBlank()
+            ) {
+                item {
+                    LastRecordedBalanceCard(settings = uiState.settings)
                 }
             }
 
@@ -463,6 +476,134 @@ private fun HeroBannerCard(
                     style = MaterialTheme.typography.bodyMedium,
                     color = Color.White.copy(alpha = 0.85f)
                 )
+            }
+        }
+    }
+}
+
+@Composable
+private fun LastRecordedBalanceCard(
+    settings: KartiSettings,
+    modifier: Modifier = Modifier
+) {
+    val formattedUpdatedAt = remember(settings.lastBalanceUpdatedAt) {
+        if (settings.lastBalanceUpdatedAt > 0L) {
+            SimpleDateFormat("hh:mm a • dd/MM", Locale.forLanguageTag("ar"))
+                .format(Date(settings.lastBalanceUpdatedAt))
+        } else {
+            ""
+        }
+    }
+
+    Card(
+        modifier = modifier
+            .fillMaxWidth()
+            .border(1.dp, EmeraldPrimary.copy(alpha = 0.42f), RoundedCornerShape(18.dp))
+            .testTag("home_last_balance_card"),
+        colors = CardDefaults.cardColors(containerColor = ElevatedNavyCard),
+        shape = RoundedCornerShape(18.dp)
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(32.dp)
+                            .clip(CircleShape)
+                            .background(EmeraldPrimary.copy(alpha = 0.16f)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Wifi,
+                            contentDescription = null,
+                            tint = EmeraldPrimary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                    Column {
+                        Text(
+                            text = "آخر رصيد مسجل",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = Color.White
+                        )
+                        if (settings.lastBalanceNetwork.isNotBlank()) {
+                            Text(
+                                text = settings.lastBalanceNetwork,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = CyanSecondary
+                            )
+                        }
+                    }
+                }
+
+                if (formattedUpdatedAt.isNotBlank()) {
+                    Surface(
+                        shape = RoundedCornerShape(50),
+                        color = DeepNavySurface
+                    ) {
+                        Text(
+                            text = formattedUpdatedAt,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                        )
+                    }
+                }
+            }
+
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .border(
+                        1.dp,
+                        EmeraldPrimary.copy(alpha = 0.28f),
+                        RoundedCornerShape(14.dp)
+                    ),
+                shape = RoundedCornerShape(14.dp),
+                color = DeepNavySurface
+            ) {
+                Column(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    if (settings.lastBalanceText.isNotBlank()) {
+                        Text(
+                            text = "📦 رصيدك الحالي: ${settings.lastBalanceText}",
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = EmeraldPrimary
+                        )
+                    }
+                    if (settings.lastTimeLeftText.isNotBlank()) {
+                        Text(
+                            text = "⏳ الصلاحية المتبقية: ${settings.lastTimeLeftText}",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = CyanSecondary
+                        )
+                    }
+                    if (settings.lastBalanceCode.isNotBlank()) {
+                        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                            Text(
+                                text = "الكود: ${settings.lastBalanceCode}",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontFamily = JetBrainsMonoFontFamily,
+                                color = Color.White.copy(alpha = 0.72f)
+                            )
+                        }
+                    }
+                }
             }
         }
     }

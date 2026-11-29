@@ -28,8 +28,18 @@ enum class ScannerLaunchMode {
 
 sealed interface SilentLoginState {
     data object Idle : SilentLoginState
-    data class Connecting(val code: String, val networkName: String = "") : SilentLoginState
-    data class Success(val code: String, val networkName: String = "") : SilentLoginState
+    data class Connecting(
+        val code: String,
+        val networkName: String = "",
+        val phaseText: String = "⏳ جاري تسجيل الدخول صامتاً..."
+    ) : SilentLoginState
+    data class Success(
+        val code: String,
+        val networkName: String = "",
+        val balanceText: String = "",
+        val timeLeftText: String = "",
+        val statusDetails: String = ""
+    ) : SilentLoginState
     data class Error(val code: String, val message: String) : SilentLoginState
 }
 
