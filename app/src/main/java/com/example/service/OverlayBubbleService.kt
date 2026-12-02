@@ -493,12 +493,22 @@ class OverlayBubbleService :
         optimizerJob = lifecycleScope.launch {
             val result = WifiSignalOptimizer.scanAndEvaluate(this@OverlayBubbleService)
             optimizerState.value = result
-            if (result is SignalOptimizerUiState.AlreadyOptimal) {
-                Toast.makeText(
-                    this@OverlayBubbleService,
-                    "✅ أنت متصل حالياً بأفضل وأقوى إشارة متاحة (الإشارة ${result.currentAp.signalPercent}%)",
-                    Toast.LENGTH_LONG
-                ).show()
+            when (result) {
+                is SignalOptimizerUiState.LocationOff -> {
+                    Toast.makeText(
+                        this@OverlayBubbleService,
+                        result.message,
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+                is SignalOptimizerUiState.AlreadyOptimal -> {
+                    Toast.makeText(
+                        this@OverlayBubbleService,
+                        "أنت متصل حالياً بأفضل إشارة متاحة (${result.currentAp.signalPercent}%)",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+                else -> Unit
             }
         }
     }

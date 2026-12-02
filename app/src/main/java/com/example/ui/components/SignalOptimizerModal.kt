@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -22,14 +23,15 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.LocationOn
 import androidx.compose.material.icons.filled.NetworkCheck
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.WarningAmber
-import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -70,10 +72,12 @@ import com.example.ui.theme.MidnightBg
 import com.example.utils.AccessPointCandidate
 import com.example.utils.QrBeamCodec
 import com.example.utils.SignalOptimizerUiState
+import com.example.utils.WifiSignalOptimizer
 
 /**
  * Smart Suggestion Modal for Wi-Fi BSSID Roaming & Signal Optimization:
- * Works safely inside Activities (Dialog) and Service overlays (WindowManager full-screen Box).
+ * Displays current AP + sorted list of all discovered same-provider APs (with band, RSSI dBm, %)
+ * and highlights any AP that is significantly stronger (+10 dBm or more).
  */
 @Composable
 fun SignalOptimizerModal(
@@ -97,7 +101,7 @@ fun SignalOptimizerModal(
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 20.dp, vertical = 16.dp),
+                    .padding(horizontal = 18.dp, vertical = 16.dp),
                 contentAlignment = Alignment.Center
             ) {
                 SignalOptimizerCardContent(
@@ -121,7 +125,7 @@ fun SignalOptimizerModal(
                     indication = null,
                     onClick = onDismiss
                 )
-                .padding(horizontal = 20.dp, vertical = 24.dp),
+                .padding(horizontal = 18.dp, vertical = 24.dp),
             contentAlignment = Alignment.Center
         ) {
             Box(
@@ -166,7 +170,8 @@ private fun SignalOptimizerCardContent(
     Surface(
         modifier = Modifier
             .fillMaxWidth()
-            .widthIn(max = 440.dp)
+            .widthIn(max = 460.dp)
+            .heightIn(max = 660.dp)
             .border(1.5.dp, borderColor, RoundedCornerShape(26.dp))
             .animateContentSize()
             .testTag("signal_optimizer_modal"),
@@ -179,7 +184,7 @@ private fun SignalOptimizerCardContent(
             modifier = Modifier
                 .verticalScroll(rememberScrollState())
                 .padding(18.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp)
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             // Top Header
             Row(
@@ -216,7 +221,7 @@ private fun SignalOptimizerCardContent(
                             overflow = TextOverflow.Ellipsis
                         )
                         Text(
-                            text = "تحسين الاتصال بين أبراج نفس الشبكة",
+                            text = "فحص جميع أبراج نفس المزود بالمنطقة",
                             style = MaterialTheme.typography.labelSmall,
                             color = CyanSecondary,
                             maxLines = 1,
@@ -244,7 +249,7 @@ private fun SignalOptimizerCardContent(
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(vertical = 20.dp),
+                            .padding(vertical = 22.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
@@ -254,7 +259,7 @@ private fun SignalOptimizerCardContent(
                             modifier = Modifier.size(44.dp)
                         )
                         Text(
-                            text = "جاري فحص نقاط البث المحيطة لنفس الشبكة...",
+                            text = "جاري مسح نقاط البث المحيطة لنفس المزود...",
                             style = MaterialTheme.typography.bodyMedium,
                             fontWeight = FontWeight.SemiBold,
                             color = Color.White,
@@ -262,7 +267,7 @@ private fun SignalOptimizerCardContent(
                         )
                         if (state.networkName.isNotBlank()) {
                             Text(
-                                text = "الشبكة: ${state.networkName}",
+                                text = "الشبكة الحالية: ${state.networkName}",
                                 style = MaterialTheme.typography.labelMedium,
                                 color = CyanSecondary
                             )
@@ -271,7 +276,8 @@ private fun SignalOptimizerCardContent(
                 }
 
                 is SignalOptimizerUiState.FoundBetterAp -> {
-                    val gainPercent = (state.bestAp.signalPercent - state.currentAp.signalPercent).coerceAtLeast(1)
+                    val gainDbm = (state.bestAp.rssiDbm - state.currentAp.rssiDbm).coerceAtLeast(1)
+                    val gainPct = (state.bestAp.signalPercent - state.currentAp.signalPercent).coerceAtLeast(1)
 
                     Surface(
                         shape = RoundedCornerShape(16.dp),
@@ -291,35 +297,48 @@ private fun SignalOptimizerCardContent(
                                 color = EmeraldPrimary
                             )
                             Text(
-                                text = "الشبكة: ${state.currentAp.ssid} • تم رصد ${state.sameSsidCount} نقاط بث (+$gainPercent% أقوى)",
+                                text = "تم رصد ${state.sameProviderCount} نقاط بث لنفس المزود • الأفضل أقوى بـ +${gainDbm} dBm (+${gainPct}%)",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = Color.White.copy(alpha = 0.88f)
                             )
                         }
                     }
 
-                    // Visual Side-by-Side / Stacked Comparison
+                    // Connected AP
                     ApSignalComparisonCard(
-                        title = "الإشارة الحالية",
+                        sectionLabel = "البرج الحالي المتصل",
                         ap = state.currentAp,
                         accentColor = if (state.currentAp.signalPercent < 40) CoralError else AmberWarning,
-                        badgeText = "الحالية",
+                        statusBadge = "متصل حالياً",
+                        isStrongerRecommended = false,
                         modifier = Modifier.testTag("optimizer_current_ap_card")
                     )
 
-                    ApSignalComparisonCard(
-                        title = "الإشارة المقترحة",
-                        ap = state.bestAp,
-                        accentColor = EmeraldPrimary,
-                        badgeText = "+$gainPercent% أقوى",
-                        modifier = Modifier.testTag("optimizer_suggested_ap_card")
+                    // All discovered APs from the same provider sorted strongest -> weakest
+                    Text(
+                        text = "الأبراج الأخرى المكتشفة لنفس المزود (${state.otherAps.size}):",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = CyanSecondary
                     )
 
-                    Text(
-                        text = "سيتم التحويل لنقطة البث الأقوى مع الحفاظ على جلسة الاتصال وبنفس الكرت دون إعادة إدخاله.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        state.otherAps.forEachIndexed { index, ap ->
+                            val deltaDbm = ap.rssiDbm - state.currentAp.rssiDbm
+                            val isClearWinner = index == 0 || deltaDbm >= WifiSignalOptimizer.MIN_IMPROVEMENT_DBM
+                            ApSignalComparisonCard(
+                                sectionLabel = if (index == 0) "الأقوى المتاح" else "برج بديل #${index + 1}",
+                                ap = ap,
+                                accentColor = if (isClearWinner) EmeraldPrimary else CyanSecondary,
+                                statusBadge = if (deltaDbm > 0) "+${deltaDbm} dBm" else "${deltaDbm} dBm",
+                                isStrongerRecommended = deltaDbm >= WifiSignalOptimizer.MIN_IMPROVEMENT_DBM,
+                                onClick = { onSwitchToBestAp(state.currentAp, ap) },
+                                modifier = Modifier.testTag(
+                                    if (index == 0) "optimizer_suggested_ap_card" else "optimizer_other_ap_$index"
+                                )
+                            )
+                        }
+                    }
 
                     Button(
                         onClick = { onSwitchToBestAp(state.currentAp, state.bestAp) },
@@ -360,7 +379,7 @@ private fun SignalOptimizerCardContent(
                         ) {
                             Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(modifier = Modifier.width(6.dp))
-                            Text("إعادة الفحص")
+                            Text("فحص جديد")
                         }
                         OutlinedButton(
                             onClick = onDismiss,
@@ -378,7 +397,7 @@ private fun SignalOptimizerCardContent(
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(vertical = 18.dp),
+                            .padding(vertical = 20.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
@@ -431,11 +450,11 @@ private fun SignalOptimizerCardContent(
                     }
 
                     ApSignalComparisonCard(
-                        title = "الإشارة المتصلة الآن",
+                        sectionLabel = "نقطة البث المتصلة الآن",
                         ap = state.targetAp,
                         accentColor = EmeraldPrimary,
-                        badgeText = "الأقوى",
-                        modifier = Modifier
+                        statusBadge = "متصل الآن",
+                        isStrongerRecommended = true
                     )
 
                     Button(
@@ -475,7 +494,7 @@ private fun SignalOptimizerCardContent(
                                 modifier = Modifier.size(26.dp)
                             )
                             Text(
-                                text = "✅ أنت متصل حالياً بأفضل وأقوى إشارة متاحة (الإشارة ${state.currentAp.signalPercent}%)",
+                                text = "أنت متصل حالياً بأفضل إشارة متاحة (${state.currentAp.signalPercent}%)",
                                 style = MaterialTheme.typography.bodyMedium,
                                 fontWeight = FontWeight.Bold,
                                 color = Color.White
@@ -484,12 +503,36 @@ private fun SignalOptimizerCardContent(
                     }
 
                     ApSignalComparisonCard(
-                        title = "نقطة البث الحالية",
+                        sectionLabel = "البرج الحالي المتصل",
                         ap = state.currentAp,
                         accentColor = EmeraldPrimary,
-                        badgeText = "${state.sameSsidCount} نقاط مرصودة",
-                        modifier = Modifier
+                        statusBadge = "${state.sameProviderCount} نقاط",
+                        isStrongerRecommended = false,
+                        modifier = Modifier.testTag("optimizer_current_ap_card")
                     )
+
+                    if (state.otherAps.isNotEmpty()) {
+                        Text(
+                            text = "الأبراج الأخرى المكتشفة لنفس المزود (${state.otherAps.size}):",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = CyanSecondary
+                        )
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            state.otherAps.forEachIndexed { index, ap ->
+                                val deltaDbm = ap.rssiDbm - state.currentAp.rssiDbm
+                                ApSignalComparisonCard(
+                                    sectionLabel = "برج بديل #${index + 1}",
+                                    ap = ap,
+                                    accentColor = if (deltaDbm > 0) EmeraldPrimary else CyanSecondary,
+                                    statusBadge = if (deltaDbm > 0) "+${deltaDbm} dBm" else "${deltaDbm} dBm",
+                                    isStrongerRecommended = false,
+                                    onClick = { onSwitchToBestAp(state.currentAp, ap) },
+                                    modifier = Modifier.testTag("optimizer_other_ap_$index")
+                                )
+                            }
+                        }
+                    }
 
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -624,23 +667,35 @@ private fun SignalOptimizerCardContent(
 
 @Composable
 private fun ApSignalComparisonCard(
-    title: String,
+    sectionLabel: String,
     ap: AccessPointCandidate,
     accentColor: Color,
-    badgeText: String,
-    modifier: Modifier = Modifier
+    statusBadge: String,
+    isStrongerRecommended: Boolean,
+    modifier: Modifier = Modifier,
+    onClick: (() -> Unit)? = null
 ) {
+    val cardModifier = modifier
+        .fillMaxWidth()
+        .border(1.dp, accentColor.copy(alpha = 0.42f), RoundedCornerShape(16.dp))
+        .let { base ->
+            if (onClick != null) {
+                base.clip(RoundedCornerShape(16.dp)).clickable(onClick = onClick)
+            } else {
+                base
+            }
+        }
+
     Surface(
-        modifier = modifier
-            .fillMaxWidth()
-            .border(1.dp, accentColor.copy(alpha = 0.40f), RoundedCornerShape(16.dp)),
+        modifier = cardModifier,
         shape = RoundedCornerShape(16.dp),
         color = ElevatedNavyCard
     ) {
         Column(
-            modifier = Modifier.padding(14.dp),
+            modifier = Modifier.padding(12.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
+            // Top label + band pill + stronger indicator + status badge
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -648,40 +703,112 @@ private fun ApSignalComparisonCard(
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.weight(1f)
                 ) {
-                    SignalBarsIndicator(
-                        activeBars = ap.bars,
-                        activeColor = accentColor
-                    )
-                    Column {
-                        Text(
-                            text = "$title: ${ap.signalPercent}% — ${ap.qualityLabel}",
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.Bold,
-                            color = Color.White
+                    if (isStrongerRecommended) {
+                        Icon(
+                            imageVector = Icons.Default.ArrowUpward,
+                            contentDescription = "إشارة أقوى",
+                            tint = EmeraldPrimary,
+                            modifier = Modifier.size(16.dp)
                         )
-                        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                        Icon(
+                            imageVector = Icons.Default.Star,
+                            contentDescription = "توصية الأقوى",
+                            tint = AmberWarning,
+                            modifier = Modifier.size(15.dp)
+                        )
+                    }
+                    Text(
+                        text = sectionLabel,
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = accentColor,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    if (ap.bandLabel.isNotBlank()) {
+                        Surface(
+                            shape = RoundedCornerShape(6.dp),
+                            color = CyanSecondary.copy(alpha = 0.16f)
+                        ) {
                             Text(
-                                text = "AP ..${ap.shortBssidSuffix} • ${ap.rssiDbm} dBm",
+                                text = ap.bandLabel,
                                 style = MaterialTheme.typography.labelSmall,
-                                fontFamily = JetBrainsMonoFontFamily,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                fontWeight = FontWeight.Bold,
+                                color = CyanSecondary,
+                                softWrap = false,
+                                maxLines = 1,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
                             )
                         }
                     }
                 }
+
+                Spacer(modifier = Modifier.width(8.dp))
 
                 Surface(
                     shape = RoundedCornerShape(50),
                     color = accentColor.copy(alpha = 0.16f)
                 ) {
                     Text(
-                        text = badgeText,
+                        text = statusBadge,
                         style = MaterialTheme.typography.labelSmall,
                         fontWeight = FontWeight.Bold,
                         color = accentColor,
+                        softWrap = false,
+                        maxLines = 1,
                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                    )
+                }
+            }
+
+            // Main row: Signal bars + Full SSID + BSSID + RSSI dBm & %
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                SignalBarsIndicator(
+                    activeBars = ap.bars,
+                    activeColor = accentColor
+                )
+
+                Column(modifier = Modifier.weight(1f)) {
+                    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                        Text(
+                            text = ap.ssid,
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = Color.White,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = "${ap.bssid} • ${ap.rssiDbm} dBm",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontFamily = JetBrainsMonoFontFamily,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+
+                Column(horizontalAlignment = Alignment.End) {
+                    Text(
+                        text = "${ap.signalPercent}%",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = accentColor,
+                        softWrap = false
+                    )
+                    Text(
+                        text = ap.qualityLabel,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        softWrap = false
                     )
                 }
             }

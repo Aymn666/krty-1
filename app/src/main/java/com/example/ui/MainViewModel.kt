@@ -202,12 +202,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         optimizerJob = viewModelScope.launch {
             val result = WifiSignalOptimizer.scanAndEvaluate(app)
             _signalOptimizerState.value = result
-            if (result is SignalOptimizerUiState.AlreadyOptimal) {
-                Toast.makeText(
-                    app,
-                    "✅ أنت متصل حالياً بأفضل وأقوى إشارة متاحة (الإشارة ${result.currentAp.signalPercent}%)",
-                    Toast.LENGTH_LONG
-                ).show()
+            when (result) {
+                is SignalOptimizerUiState.LocationOff -> {
+                    Toast.makeText(app, result.message, Toast.LENGTH_LONG).show()
+                }
+                is SignalOptimizerUiState.AlreadyOptimal -> {
+                    Toast.makeText(
+                        app,
+                        "أنت متصل حالياً بأفضل إشارة متاحة (${result.currentAp.signalPercent}%)",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+                else -> Unit
             }
         }
     }

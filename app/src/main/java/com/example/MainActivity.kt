@@ -241,12 +241,7 @@ fun KartiAppRoot(
             viewModel.startSignalOptimization()
         } else {
             pendingSignalOptimizerAfterLocationGrant = true
-            locationPermissionLauncher.launch(
-                arrayOf(
-                    Manifest.permission.ACCESS_FINE_LOCATION,
-                    Manifest.permission.ACCESS_COARSE_LOCATION
-                )
-            )
+            locationPermissionLauncher.launch(PermissionHelper.requiredWifiScanPermissions())
         }
     }
 
@@ -537,12 +532,7 @@ fun KartiAppRoot(
                 onRescan = triggerSignalOptimizer,
                 onRequestLocationPermission = {
                     pendingSignalOptimizerAfterLocationGrant = true
-                    locationPermissionLauncher.launch(
-                        arrayOf(
-                            Manifest.permission.ACCESS_FINE_LOCATION,
-                            Manifest.permission.ACCESS_COARSE_LOCATION
-                        )
-                    )
+                    locationPermissionLauncher.launch(PermissionHelper.requiredWifiScanPermissions())
                 },
                 onOpenLocationSettings = {
                     PermissionHelper.openLocationSettings(context)
