@@ -13,11 +13,16 @@ import com.example.service.AutoFillStatus
 import com.example.service.CardDispatchCoordinator
 import com.example.service.OverlayBubbleService
 import com.example.service.ScannerOverlayService
+import com.example.utils.AccessPointCandidate
 import com.example.utils.PermissionHelper
 import com.example.utils.PermissionStatus
+import com.example.utils.SignalOptimizerUiState
+import com.example.utils.WifiSignalOptimizer
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
@@ -41,6 +46,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _permissions = MutableStateFlow(PermissionHelper.checkAllPermissions(application))
     private val _hasAttemptedOverlayGrant = MutableStateFlow(false)
+    private val _signalOptimizerState = MutableStateFlow<SignalOptimizerUiState>(SignalOptimizerUiState.Hidden)
+    val signalOptimizerState: StateFlow<SignalOptimizerUiState> = _signalOptimizerState.asStateFlow()
+    private var optimizerJob: Job? = null
 
     val uiState: StateFlow<MainUiState> = combine(
         settingsStore.settingsFlow,
@@ -185,5 +193,42 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun clearAllHistory() {
         viewModelScope.launch { historyRepo.clearAll() }
+    }
+
+    fun startSignalOptimization() {
+        optimizerJob?.cancel()
+        val currentNet = uiState.value.detectedNetwork
+        _signalOptimizerState.value = SignalOptimizerUiState.Scanning(currentNet)
+        optimizerJob = viewModelScope.launch {
+            val result = WifiSignalOptimizer.scanAndEvaluate(app)
+            _signalOptimizerState.value = result
+            if (result is SignalOptimizerUiState.AlreadyOptimal) {
+                Toast.makeText(
+                    app,
+                    "✅ أنت متصل حالياً بأفضل وأقوى إشارة متاحة (الإشارة ${result.currentAp.signalPercent}%)",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+        }
+    }
+
+    fun switchToStrongerAp(currentAp: AccessPointCandidate, bestAp: AccessPointCandidate) {
+        optimizerJob?.cancel()
+        _signalOptimizerState.value = SignalOptimizerUiState.Switching(currentAp, bestAp)
+        optimizerJob = viewModelScope.launch {
+            val result = WifiSignalOptimizer.switchToStrongerAp(app, currentAp, bestAp)
+            _signalOptimizerState.value = result
+            if (result is SignalOptimizerUiState.SwitchedSuccess) {
+                if (uiState.value.settings.vibrationEnabled) {
+                    PermissionHelper.triggerSuccessVibration(app)
+                }
+                Toast.makeText(app, result.message, Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    fun dismissSignalOptimizer() {
+        optimizerJob?.cancel()
+        _signalOptimizerState.value = SignalOptimizerUiState.Hidden
     }
 }

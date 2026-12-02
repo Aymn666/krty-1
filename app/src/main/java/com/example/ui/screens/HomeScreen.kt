@@ -27,6 +27,7 @@ import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Layers
+import androidx.compose.material.icons.filled.NetworkCheck
 import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.NotificationsNone
 import androidx.compose.material.icons.filled.OpenInBrowser
@@ -99,6 +100,7 @@ fun HomeScreen(
     onToggleFloatingBubble: () -> Unit,
     onCopyCode: (String) -> Unit,
     onOpenCaptivePortal: () -> Unit,
+    onOptimizeSignal: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -248,6 +250,24 @@ fun HomeScreen(
                             Spacer(modifier = Modifier.width(8.dp))
                             Text("فتح نافذة الكاميرا العائمة فوق التطبيقات")
                         }
+                    }
+
+                    FilledTonalButton(
+                        onClick = onOptimizeSignal,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .testTag("optimize_signal_button"),
+                        shape = RoundedCornerShape(14.dp)
+                    ) {
+                        Icon(
+                            Icons.Default.NetworkCheck,
+                            contentDescription = null,
+                            tint = EmeraldPrimary,
+                            modifier = Modifier.size(19.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("تحسين الاتصال 📶", fontWeight = FontWeight.Bold)
                     }
                 }
             }

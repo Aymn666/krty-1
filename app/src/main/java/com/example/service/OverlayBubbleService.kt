@@ -3,14 +3,12 @@ package com.example.service
 import android.annotation.SuppressLint
 import android.app.Notification
 import android.app.PendingIntent
-import android.app.Service
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
-import android.os.IBinder
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
@@ -18,32 +16,115 @@ import android.view.ViewConfiguration
 import android.view.WindowManager
 import android.widget.FrameLayout
 import android.widget.ImageView
+import android.widget.Toast
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.NetworkCheck
+import androidx.compose.material.icons.filled.QrCodeScanner
+import androidx.compose.material.icons.filled.VisibilityOff
+import androidx.compose.material.icons.filled.Wifi
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.ComposeView
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.platform.ViewCompositionStrategy
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.unit.dp
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.LifecycleService
+import androidx.lifecycle.ViewModelStore
+import androidx.lifecycle.ViewModelStoreOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.setViewTreeLifecycleOwner
+import androidx.lifecycle.setViewTreeViewModelStoreOwner
+import androidx.savedstate.SavedStateRegistry
+import androidx.savedstate.SavedStateRegistryController
+import androidx.savedstate.SavedStateRegistryOwner
+import androidx.savedstate.setViewTreeSavedStateRegistryOwner
 import com.example.KartiApplication
 import com.example.MainActivity
 import com.example.R
+import com.example.ui.components.SignalOptimizerModal
+import com.example.ui.theme.CyanSecondary
+import com.example.ui.theme.DeepNavySurface
+import com.example.ui.theme.EmeraldPrimary
+import com.example.ui.theme.KartiTheme
+import com.example.ui.theme.MidnightBg
+import com.example.utils.AccessPointCandidate
 import com.example.utils.PermissionHelper
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
+import com.example.utils.SignalOptimizerUiState
+import com.example.utils.WifiSignalOptimizer
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlin.math.abs
 
-class OverlayBubbleService : Service() {
+class OverlayBubbleService :
+    LifecycleService(),
+    SavedStateRegistryOwner,
+    ViewModelStoreOwner {
+
+    private val savedStateRegistryController = SavedStateRegistryController.create(this)
+    override val savedStateRegistry: SavedStateRegistry
+        get() = savedStateRegistryController.savedStateRegistry
+
+    private val store = ViewModelStore()
+    override val viewModelStore: ViewModelStore
+        get() = store
 
     private var windowManager: WindowManager? = null
     private var bubbleRoot: FrameLayout? = null
+    private var quickMenuOverlayView: ComposeView? = null
+    private var optimizerOverlayView: ComposeView? = null
     private var layoutParams: WindowManager.LayoutParams? = null
-    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private var optimizerJob: Job? = null
 
-    override fun onBind(intent: Intent?): IBinder? = null
+    private val isQuickMenuVisible = MutableStateFlow(false)
+    private val optimizerState = MutableStateFlow<SignalOptimizerUiState>(SignalOptimizerUiState.Hidden)
 
     override fun onCreate() {
+        savedStateRegistryController.performRestore(null)
         super.onCreate()
         startBubbleForeground()
         if (!PermissionHelper.isOverlayGranted(this)) {
@@ -56,6 +137,7 @@ class OverlayBubbleService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        super.onStartCommand(intent, flags, startId)
         if (intent?.action == ACTION_STOP) {
             stopBubbleImmediately()
             return START_NOT_STICKY
@@ -71,12 +153,14 @@ class OverlayBubbleService : Service() {
     }
 
     private fun observePortalVisibility() {
-        serviceScope.launch {
+        lifecycleScope.launch {
             combine(
                 CardDispatchCoordinator.isPortalBrowserOpen,
-                CardDispatchCoordinator.isScannerOverlayRunning
-            ) { isPortalOpen, isScannerOpen ->
-                isPortalOpen || isScannerOpen
+                CardDispatchCoordinator.isScannerOverlayRunning,
+                isQuickMenuVisible,
+                optimizerState
+            ) { isPortalOpen, isScannerOpen, quickMenuOpen, optState ->
+                isPortalOpen || isScannerOpen || quickMenuOpen || optState !is SignalOptimizerUiState.Hidden
             }.collectLatest { shouldHide ->
                 bubbleRoot?.visibility = if (shouldHide) View.GONE else View.VISIBLE
             }
@@ -227,7 +311,6 @@ class OverlayBubbleService : Service() {
                     if (!isDragging) {
                         onBubbleTapped()
                     } else {
-                        // Snap to nearest horizontal edge
                         val center = params.x + wrapperSizePx / 2
                         params.x = if (center < screenWidth / 2) {
                             (8 * density).toInt()
@@ -255,16 +338,19 @@ class OverlayBubbleService : Service() {
         runCatching { windowManager?.addView(root, params) }
     }
 
-    private fun stopBubbleImmediately() {
-        bubbleRoot?.let { view ->
-            view.visibility = View.GONE
-            runCatching { windowManager?.removeViewImmediate(view) }
+    private fun onBubbleTapped() {
+        if (!PermissionHelper.isOverlayGranted(this)) {
+            CardDispatchCoordinator.openInAppPortal(
+                context = this,
+                autoStartScanner = true
+            )
+            return
         }
-        bubbleRoot = null
-        stopSelf()
+        showQuickMenuOverlay()
     }
 
-    private fun onBubbleTapped() {
+    private fun launchScannerFromBubble() {
+        dismissQuickMenuOverlay()
         if (PermissionHelper.isCameraGranted(this) && PermissionHelper.isOverlayGranted(this)) {
             val scannerIntent = Intent(this, ScannerOverlayService::class.java)
             runCatching {
@@ -283,13 +369,198 @@ class OverlayBubbleService : Service() {
         }
     }
 
+    private fun showQuickMenuOverlay() {
+        if (quickMenuOverlayView != null) return
+        val wm = windowManager ?: return
+        isQuickMenuVisible.value = true
+
+        val view = ComposeView(this).apply {
+            setViewTreeLifecycleOwner(this@OverlayBubbleService)
+            setViewTreeViewModelStoreOwner(this@OverlayBubbleService)
+            setViewTreeSavedStateRegistryOwner(this@OverlayBubbleService)
+            setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnDetachedFromWindow)
+            setContent {
+                KartiTheme {
+                    val networkName by CardDispatchCoordinator.detectedNetworkName.collectAsStateWithLifecycle()
+                    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+                        BubbleQuickMenuContent(
+                            networkName = networkName,
+                            onScanCard = { launchScannerFromBubble() },
+                            onOptimizeSignal = { startSignalOptimizationFromBubble() },
+                            onHideBubble = { stopBubbleImmediately() },
+                            onDismiss = { dismissQuickMenuOverlay() }
+                        )
+                    }
+                }
+            }
+        }
+
+        val overlayParams = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.CENTER
+        }
+
+        quickMenuOverlayView = view
+        runCatching { wm.addView(view, overlayParams) }
+    }
+
+    private fun dismissQuickMenuOverlay() {
+        isQuickMenuVisible.value = false
+        quickMenuOverlayView?.let { view ->
+            runCatching { windowManager?.removeViewImmediate(view) }
+        }
+        quickMenuOverlayView = null
+    }
+
+    private fun startSignalOptimizationFromBubble() {
+        dismissQuickMenuOverlay()
+
+        if (!PermissionHelper.isLocationGranted(this)) {
+            // Runtime permission dialogs must be requested from an Activity
+            val intent = Intent(this, MainActivity::class.java).apply {
+                addFlags(
+                    Intent.FLAG_ACTIVITY_NEW_TASK or
+                        Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                        Intent.FLAG_ACTIVITY_SINGLE_TOP
+                )
+                putExtra(MainActivity.EXTRA_RUN_SIGNAL_OPTIMIZER, true)
+            }
+            runCatching { startActivity(intent) }
+            return
+        }
+
+        ensureOptimizerOverlayAttached()
+        runSignalScan()
+    }
+
+    private fun ensureOptimizerOverlayAttached() {
+        if (optimizerOverlayView != null) return
+        val wm = windowManager ?: return
+
+        val view = ComposeView(this).apply {
+            setViewTreeLifecycleOwner(this@OverlayBubbleService)
+            setViewTreeViewModelStoreOwner(this@OverlayBubbleService)
+            setViewTreeSavedStateRegistryOwner(this@OverlayBubbleService)
+            setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnDetachedFromWindow)
+            setContent {
+                KartiTheme {
+                    val state by optimizerState.collectAsStateWithLifecycle()
+                    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+                        SignalOptimizerModal(
+                            state = state,
+                            onSwitchToBestAp = { cur, best ->
+                                switchToStrongerApFromBubble(cur, best)
+                            },
+                            onRescan = { runSignalScan() },
+                            onRequestLocationPermission = {
+                                dismissOptimizerOverlay()
+                                startSignalOptimizationFromBubble()
+                            },
+                            onOpenLocationSettings = {
+                                dismissOptimizerOverlay()
+                                PermissionHelper.openLocationSettings(this@OverlayBubbleService)
+                            },
+                            onDismiss = { dismissOptimizerOverlay() }
+                        )
+                    }
+                }
+            }
+        }
+
+        val overlayParams = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.CENTER
+        }
+
+        optimizerOverlayView = view
+        runCatching { wm.addView(view, overlayParams) }
+    }
+
+    private fun runSignalScan() {
+        optimizerJob?.cancel()
+        val net = CardDispatchCoordinator.detectedNetworkName.value
+        optimizerState.value = SignalOptimizerUiState.Scanning(net)
+        optimizerJob = lifecycleScope.launch {
+            val result = WifiSignalOptimizer.scanAndEvaluate(this@OverlayBubbleService)
+            optimizerState.value = result
+            if (result is SignalOptimizerUiState.AlreadyOptimal) {
+                Toast.makeText(
+                    this@OverlayBubbleService,
+                    "✅ أنت متصل حالياً بأفضل وأقوى إشارة متاحة (الإشارة ${result.currentAp.signalPercent}%)",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+        }
+    }
+
+    private fun switchToStrongerApFromBubble(
+        currentAp: AccessPointCandidate,
+        bestAp: AccessPointCandidate
+    ) {
+        optimizerJob?.cancel()
+        optimizerState.value = SignalOptimizerUiState.Switching(currentAp, bestAp)
+        optimizerJob = lifecycleScope.launch {
+            val result = WifiSignalOptimizer.switchToStrongerAp(
+                context = this@OverlayBubbleService,
+                currentAp = currentAp,
+                targetAp = bestAp
+            )
+            optimizerState.value = result
+            if (result is SignalOptimizerUiState.SwitchedSuccess) {
+                val app = applicationContext as? KartiApplication
+                val vibrate = app?.settingsDataStore?.settingsFlow?.first()?.vibrationEnabled ?: true
+                if (vibrate) {
+                    PermissionHelper.triggerSuccessVibration(this@OverlayBubbleService)
+                }
+                Toast.makeText(
+                    this@OverlayBubbleService,
+                    result.message,
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+        }
+    }
+
+    private fun dismissOptimizerOverlay() {
+        optimizerJob?.cancel()
+        optimizerState.value = SignalOptimizerUiState.Hidden
+        optimizerOverlayView?.let { view ->
+            runCatching { windowManager?.removeViewImmediate(view) }
+        }
+        optimizerOverlayView = null
+    }
+
+    private fun stopBubbleImmediately() {
+        dismissQuickMenuOverlay()
+        dismissOptimizerOverlay()
+        bubbleRoot?.let { view ->
+            view.visibility = View.GONE
+            runCatching { windowManager?.removeViewImmediate(view) }
+        }
+        bubbleRoot = null
+        stopSelf()
+    }
+
     override fun onDestroy() {
-        serviceScope.cancel()
+        optimizerJob?.cancel()
+        dismissQuickMenuOverlay()
+        dismissOptimizerOverlay()
         CardDispatchCoordinator.setBubbleRunning(false)
         bubbleRoot?.let { view ->
             runCatching { windowManager?.removeViewImmediate(view) }
         }
         bubbleRoot = null
+        store.clear()
         super.onDestroy()
     }
 
@@ -297,5 +568,162 @@ class OverlayBubbleService : Service() {
         const val ACTION_STOP = "com.example.action.STOP_BUBBLE"
         const val EXTRA_NETWORK_NAME = "extra_network_name"
         private const val NOTIFICATION_ID = 4001
+    }
+}
+
+@Composable
+private fun BubbleQuickMenuContent(
+    networkName: String,
+    onScanCard: () -> Unit,
+    onOptimizeSignal: () -> Unit,
+    onHideBubble: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(androidx.compose.ui.graphics.Color.Black.copy(alpha = 0.62f))
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = onDismiss
+            )
+            .padding(horizontal = 24.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth()
+                .widthIn(max = 360.dp)
+                .border(1.5.dp, EmeraldPrimary.copy(alpha = 0.55f), RoundedCornerShape(24.dp))
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = {}
+                )
+                .testTag("bubble_quick_menu"),
+            shape = RoundedCornerShape(24.dp),
+            color = DeepNavySurface,
+            tonalElevation = 12.dp,
+            shadowElevation = 16.dp
+        ) {
+            Column(
+                modifier = Modifier.padding(18.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(36.dp)
+                                .clip(CircleShape)
+                                .background(EmeraldPrimary.copy(alpha = 0.16f)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Wifi,
+                                contentDescription = null,
+                                tint = EmeraldPrimary,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                        Column {
+                            Text(
+                                text = "القائمة السريعة",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = androidx.compose.ui.graphics.Color.White
+                            )
+                            if (networkName.isNotBlank()) {
+                                Text(
+                                    text = networkName,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = CyanSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
+
+                    IconButton(
+                        onClick = onDismiss,
+                        modifier = Modifier
+                            .size(48.dp)
+                            .testTag("bubble_menu_close")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Close,
+                            contentDescription = "إغلاق القائمة السريعة",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+
+                Button(
+                    onClick = onScanCard,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(50.dp)
+                        .testTag("bubble_menu_scan_card"),
+                    shape = RoundedCornerShape(14.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = EmeraldPrimary,
+                        contentColor = MidnightBg
+                    )
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.QrCodeScanner,
+                        contentDescription = null,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("مسح كرت الآن 📷", fontWeight = FontWeight.Bold)
+                }
+
+                FilledTonalButton(
+                    onClick = onOptimizeSignal,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("bubble_menu_optimize_signal"),
+                    shape = RoundedCornerShape(14.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.NetworkCheck,
+                        contentDescription = null,
+                        tint = CyanSecondary,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("تحسين الاتصال 📶", fontWeight = FontWeight.Bold)
+                }
+
+                OutlinedButton(
+                    onClick = onHideBubble,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("bubble_menu_hide"),
+                    shape = RoundedCornerShape(14.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.VisibilityOff,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("إخفاء الأيقونة")
+                }
+            }
+        }
     }
 }

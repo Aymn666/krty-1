@@ -73,6 +73,7 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import com.example.ui.MainViewModel
+import com.example.ui.components.SignalOptimizerModal
 import com.example.ui.screens.HistoryScreen
 import com.example.ui.screens.HomeScreen
 import com.example.ui.screens.InAppScannerScreen
@@ -82,6 +83,7 @@ import com.example.ui.theme.EmeraldPrimary
 import com.example.ui.theme.KartiTheme
 import com.example.ui.theme.MidnightBg
 import com.example.utils.PermissionHelper
+import com.example.utils.SignalOptimizerUiState
 
 const val ROUTE_HOME = "home"
 const val ROUTE_HISTORY = "history"
@@ -100,6 +102,7 @@ class MainActivity : ComponentActivity() {
 
     private val viewModel: MainViewModel by viewModels()
     private var openScannerTrigger by mutableIntStateOf(0)
+    private var openSignalOptimizerTrigger by mutableIntStateOf(0)
     private var launchScannerMode by mutableStateOf(ScannerLaunchMode.REVIEW)
     private var launchedFromWidget by mutableStateOf(false)
 
@@ -116,6 +119,7 @@ class MainActivity : ComponentActivity() {
                 KartiAppRoot(
                     viewModel = viewModel,
                     openScannerTrigger = openScannerTrigger,
+                    openSignalOptimizerTrigger = openSignalOptimizerTrigger,
                     launchScannerMode = launchScannerMode,
                     launchedFromWidget = launchedFromWidget,
                     onResetScannerLaunchMode = {
@@ -150,12 +154,17 @@ class MainActivity : ComponentActivity() {
             intent.removeExtra(EXTRA_SCANNER_MODE)
             intent.removeExtra(EXTRA_FROM_WIDGET)
         }
+        if (intent?.getBooleanExtra(EXTRA_RUN_SIGNAL_OPTIMIZER, false) == true) {
+            openSignalOptimizerTrigger++
+            intent.removeExtra(EXTRA_RUN_SIGNAL_OPTIMIZER)
+        }
     }
 
     companion object {
         const val EXTRA_OPEN_IN_APP_SCANNER = "extra_open_in_app_scanner"
         const val EXTRA_SCANNER_MODE = "extra_scanner_mode"
         const val EXTRA_FROM_WIDGET = "extra_from_widget"
+        const val EXTRA_RUN_SIGNAL_OPTIMIZER = "extra_run_signal_optimizer"
     }
 }
 
@@ -164,6 +173,7 @@ class MainActivity : ComponentActivity() {
 fun KartiAppRoot(
     viewModel: MainViewModel,
     openScannerTrigger: Int,
+    openSignalOptimizerTrigger: Int = 0,
     launchScannerMode: ScannerLaunchMode = ScannerLaunchMode.REVIEW,
     launchedFromWidget: Boolean = false,
     onResetScannerLaunchMode: () -> Unit = {},
@@ -172,10 +182,12 @@ fun KartiAppRoot(
     val context = LocalContext.current
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val silentLoginState by CardDispatchCoordinator.silentLoginState.collectAsStateWithLifecycle()
+    val signalOptimizerState by viewModel.signalOptimizerState.collectAsStateWithLifecycle()
     val navController = rememberNavController()
     val backStackEntry by navController.currentBackStackEntryAsState()
     val currentRoute = backStackEntry?.destination?.route ?: ROUTE_HOME
     var pendingScannerAfterCameraGrant by remember { mutableStateOf(false) }
+    var pendingSignalOptimizerAfterLocationGrant by remember { mutableStateOf(false) }
 
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
         viewModel.refreshPermissions()
@@ -206,6 +218,38 @@ fun KartiAppRoot(
         }
     }
 
+    val locationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) {
+        viewModel.refreshPermissions()
+        val granted = PermissionHelper.isLocationGranted(context)
+        if (granted && pendingSignalOptimizerAfterLocationGrant) {
+            pendingSignalOptimizerAfterLocationGrant = false
+            viewModel.startSignalOptimization()
+        } else if (!granted) {
+            pendingSignalOptimizerAfterLocationGrant = false
+            Toast.makeText(
+                context,
+                "صلاحية الموقع مطلوبة لفحص نقاط البث المحيطة للواي فاي",
+                Toast.LENGTH_LONG
+            ).show()
+        }
+    }
+
+    val triggerSignalOptimizer: () -> Unit = {
+        if (PermissionHelper.isLocationGranted(context)) {
+            viewModel.startSignalOptimization()
+        } else {
+            pendingSignalOptimizerAfterLocationGrant = true
+            locationPermissionLauncher.launch(
+                arrayOf(
+                    Manifest.permission.ACCESS_FINE_LOCATION,
+                    Manifest.permission.ACCESS_COARSE_LOCATION
+                )
+            )
+        }
+    }
+
     LaunchedEffect(openScannerTrigger) {
         if (openScannerTrigger > 0) {
             if (PermissionHelper.isCameraGranted(context)) {
@@ -216,6 +260,12 @@ fun KartiAppRoot(
                 pendingScannerAfterCameraGrant = true
                 cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
             }
+        }
+    }
+
+    LaunchedEffect(openSignalOptimizerTrigger) {
+        if (openSignalOptimizerTrigger > 0) {
+            triggerSignalOptimizer()
         }
     }
 
@@ -394,7 +444,8 @@ fun KartiAppRoot(
                                 }
                             },
                             onCopyCode = { code -> viewModel.copyCardCode(code) },
-                            onOpenCaptivePortal = { viewModel.openCaptivePortal() }
+                            onOpenCaptivePortal = { viewModel.openCaptivePortal() },
+                            onOptimizeSignal = triggerSignalOptimizer
                         )
                     }
 
@@ -474,6 +525,29 @@ fun KartiAppRoot(
                 onDismiss = {
                     CardDispatchCoordinator.clearSilentLoginState()
                 }
+            )
+        }
+
+        if (signalOptimizerState !is SignalOptimizerUiState.Hidden) {
+            SignalOptimizerModal(
+                state = signalOptimizerState,
+                onSwitchToBestAp = { currentAp, bestAp ->
+                    viewModel.switchToStrongerAp(currentAp, bestAp)
+                },
+                onRescan = triggerSignalOptimizer,
+                onRequestLocationPermission = {
+                    pendingSignalOptimizerAfterLocationGrant = true
+                    locationPermissionLauncher.launch(
+                        arrayOf(
+                            Manifest.permission.ACCESS_FINE_LOCATION,
+                            Manifest.permission.ACCESS_COARSE_LOCATION
+                        )
+                    )
+                },
+                onOpenLocationSettings = {
+                    PermissionHelper.openLocationSettings(context)
+                },
+                onDismiss = { viewModel.dismissSignalOptimizer() }
             )
         }
     }
