@@ -560,16 +560,7 @@ private fun PortalBrowserScreen(
                 AndroidView(
                     factory = { ctx ->
                         WebView(ctx).apply {
-                            val webSettings = this.settings
-                            webSettings.javaScriptEnabled = true
-                            webSettings.domStorageEnabled = true
-                            webSettings.loadsImagesAutomatically = true
-                            webSettings.useWideViewPort = true
-                            webSettings.loadWithOverviewMode = true
-                            webSettings.builtInZoomControls = true
-                            webSettings.displayZoomControls = false
-                            webSettings.setSupportMultipleWindows(false)
-                            webSettings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+                            WifiPortalHelper.configurePortalWebView(this)
                             webChromeClient = object : WebChromeClient() {
                                 override fun onProgressChanged(view: WebView?, newProgress: Int) {
                                     loadProgress = newProgress

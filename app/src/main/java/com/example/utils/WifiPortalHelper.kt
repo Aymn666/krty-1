@@ -1,10 +1,14 @@
 package com.example.utils
 
+import android.annotation.SuppressLint
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.os.Build
+import android.webkit.CookieManager
+import android.webkit.WebSettings
+import android.webkit.WebView
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.net.HttpURLConnection
@@ -94,6 +98,33 @@ object WifiPortalHelper {
             lower.contains("alogin.html") ||
             lower.contains("/balance") ||
             lower.contains("/success")
+    }
+
+    /**
+     * Unified WebView engine configuration shared by Preview Login (PortalBrowserActivity)
+     * and Silent Login (SilentPortalLoginService) so cookies, JS, DOM storage, and viewport
+     * behavior are 100% identical.
+     */
+    @SuppressLint("SetJavaScriptEnabled")
+    fun configurePortalWebView(webView: WebView) {
+        runCatching {
+            CookieManager.getInstance().apply {
+                setAcceptCookie(true)
+                setAcceptThirdPartyCookies(webView, true)
+            }
+        }
+        webView.settings.apply {
+            javaScriptEnabled = true
+            domStorageEnabled = true
+            loadsImagesAutomatically = true
+            useWideViewPort = true
+            loadWithOverviewMode = true
+            builtInZoomControls = true
+            displayZoomControls = false
+            setSupportMultipleWindows(false)
+            mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+            cacheMode = WebSettings.LOAD_DEFAULT
+        }
     }
 
     fun escapeJsString(value: String): String {
@@ -522,15 +553,20 @@ object WifiPortalHelper {
 
                     var errorWords = [
                         'غير صحيح', 'خاطئ', 'خطأ', 'منتهي', 'منتهية', 'انتهى', 'انتهت', 'نفاد', 'نفذ', 'نفذت',
-                        'لا يوجد رصيد', 'مستنفد', 'مستخدم في', 'مستخدم حاليا', 'مستخدم حالياً', 'تم استخدام',
+                        'لا يوجد رصيد', 'مستنفد', 'استنفذ', 'مستخدم في', 'مستخدم حاليا', 'مستخدم حالياً', 'تم استخدام',
                         'جهاز آخر', 'جهاز اخر', 'محظور', 'موقوف', 'معطل', 'غير صالح', 'غير موجود', 'فشل',
-                        'مرفوض', 'تجاوزت', 'الحد الأقصى', 'الحد الاقصى', 'اسم المستخدم', 'كلمة المرور',
-                        'تحقق من', 'تأكد من', 'انتهت صلاحية', 'رصيدك', 'عذرا', 'عذراً', 'لا يمكنك',
+                        'مرفوض', 'تجاوزت', 'الحد الأقصى', 'الحد الاقصى', 'انتهت صلاحية',
+                        'رصيدك نفذ', 'رصيدك غير كافي', 'رصيدك لا يكفي', 'رصيدك منتهي',
+                        'عذرا', 'عذراً', 'لا يمكنك',
                         'invalid', 'expired', 'wrong', 'failed', 'error', 'no more', 'limit reached',
-                        'uptime limit', 'limit', 'credit', 'already', 'another device', 'simultaneous',
-                        'disabled', 'not found', 'denied', 'blocked', 'incorrect', 'cannot'
+                        'uptime limit', 'traffic limit', 'session limit',
+                        'no credit', 'out of credit', 'insufficient credit',
+                        'already in use', 'already logged', 'already connected',
+                        'another device', 'simultaneous', 'disabled', 'not found', 'denied', 'blocked',
+                        'incorrect', 'cannot'
                     ];
 
+                    var isConfirmedStatusDom = (hasLogoutButton && !hasLoginInput);
                     var errorMessage = '';
                     if (alertMessage) {
                         errorMessage = alertMessage;
@@ -541,6 +577,8 @@ object WifiPortalHelper {
                         var low = txt.toLowerCase();
                         if (low === 'error' || low === 'خطأ' || low === 'تنبيه') return false;
                         if (low.indexOf('أدخل رقم الكرت') === 0 || low.indexOf('ادخل رقم الكرت') === 0) return false;
+                        if (low.indexOf('الرصيد المتبقي') === 0 || low.indexOf('التحميل المتبقي') === 0) return false;
+                        if (low.indexOf('الوقت المتبقي') === 0 || low.indexOf('الصلاحية المتبقية') === 0) return false;
                         return true;
                     }
 
@@ -554,7 +592,7 @@ object WifiPortalHelper {
                         'font[color="red"]', 'font[color="#ff0000"]', '[style*="color:red"]', '[style*="color: red"]'
                     ];
 
-                    if (!errorMessage) {
+                    if (!errorMessage && !isConfirmedStatusDom) {
                         for (var s = 0; s < prioritySelectors.length && !errorMessage; s++) {
                             var nodes = document.querySelectorAll(prioritySelectors[s]);
                             var bestCandidate = '';
@@ -582,7 +620,7 @@ object WifiPortalHelper {
                     }
 
                     // Check elements near the login input (above/below inside parent/form) or reddish DOM text
-                    if (!errorMessage) {
+                    if (!errorMessage && !isConfirmedStatusDom) {
                         var extraContainers = [];
                         if (firstLoginInput) {
                             var scopeRoot = firstLoginInput.form || firstLoginInput.parentElement;
@@ -617,7 +655,7 @@ object WifiPortalHelper {
                     }
 
                     // Final line-by-line scan fallback
-                    if (!errorMessage && bodyText) {
+                    if (!errorMessage && !isConfirmedStatusDom && bodyText) {
                         var lines = bodyText.split(/\n+/);
                         for (var l = 0; l < lines.length; l++) {
                             var ln = lines[l].replace(/\s+/g, ' ').trim();
@@ -631,7 +669,7 @@ object WifiPortalHelper {
                         }
                     }
 
-                    var hasErrorKeywords = !!errorMessage || errorWords.some(function(w) { return bodyLower.indexOf(w) !== -1; });
+                    var hasErrorKeywords = !isConfirmedStatusDom && (!!errorMessage || errorWords.some(function(w) { return bodyLower.indexOf(w) !== -1; }));
 
                     // Smart Balance & Remaining Time Extractor
                     var remainingBalanceRaw = '';

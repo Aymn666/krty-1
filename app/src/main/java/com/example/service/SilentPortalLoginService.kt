@@ -64,13 +64,14 @@ import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 
 /**
- * Background foreground-service that runs the app's existing Captive Portal WebView
- * discovery and auto-fill engine silently (hidden from view) with a Real DOM & Response
- * Inspector:
- * 1) Captures window.alert dialogs and literal DOM error messages immediately after submit.
- * 2) Monitors the page for 10 seconds if no error appears, then reloads the portal page
- *    in the background and inspects the reloaded DOM + actual internet connectivity before
- *    reporting true success or honest failure.
+ * Background foreground-service that unifies Silent Login with Preview Login
+ * (PortalBrowserActivity):
+ * 1) Uses the exact same hidden off-screen WebView setup, gateway discovery,
+ *    and immediate buildAutoFillAndSubmitScript(code, autoClick = true) injection.
+ * 2) Immediately after clicking login, waits 3 seconds, then forces a real uncached
+ *    WebView page reload to fetch the live MikroTik portal state.
+ * 3) Inspects the reloaded DOM cleanly (no mocking): displays the extracted remaining
+ *    balance/time card on success, or the exact verbatim error message from the page on failure.
  */
 class SilentPortalLoginService :
     LifecycleService(),
@@ -93,15 +94,20 @@ class SilentPortalLoginService :
 
     private var activeCode: String = ""
     private var activeNetworkName: String = ""
+    private var initialLoginUrl: String? = null
+    private var currentUrl: String = ""
+    private var capturedJsAlert: String = ""
     private var usedProbeFallback = false
     private var injectionAttempts = 0
     private var hasSubmittedCode = false
     private var isPageLoading = true
     private var isVerificationReloading = false
+    private var hasStartedVerificationReload = false
     private var reloadFinishedSignal: CompletableDeferred<String>? = null
     private var isTerminalState = false
 
-    private var monitoringJob: Job? = null
+    private var reloadFlowJob: Job? = null
+    private var retryInjectJob: Job? = null
     private var timeoutJob: Job? = null
     private var autoFinishJob: Job? = null
 
@@ -129,18 +135,23 @@ class SilentPortalLoginService :
     }
 
     private fun startLoginAttempt() {
-        monitoringJob?.cancel()
+        reloadFlowJob?.cancel()
+        retryInjectJob?.cancel()
         timeoutJob?.cancel()
         autoFinishJob?.cancel()
         reloadFinishedSignal?.cancel()
         reloadFinishedSignal = null
         mainHandler.removeCallbacksAndMessages(null)
 
+        initialLoginUrl = null
+        currentUrl = ""
+        capturedJsAlert = ""
         usedProbeFallback = false
         injectionAttempts = 0
         hasSubmittedCode = false
         isPageLoading = true
         isVerificationReloading = false
+        hasStartedVerificationReload = false
         isTerminalState = false
 
         CardDispatchCoordinator.updateSilentLoginState(
@@ -257,19 +268,15 @@ class SilentPortalLoginService :
         destroyHiddenWebViewOnly()
 
         val startUrl = WifiPortalHelper.resolvePortalStartUrl(this)
+        currentUrl = startUrl
         val density = resources.displayMetrics.density
         val viewportWidthPx = (390 * density).toInt().coerceAtLeast(720)
         val viewportHeightPx = (640 * density).toInt().coerceAtLeast(1080)
 
         val wv = WebView(this).apply {
-            val webSettings = this.settings
-            webSettings.javaScriptEnabled = true
-            webSettings.domStorageEnabled = true
-            webSettings.loadsImagesAutomatically = true
-            webSettings.useWideViewPort = true
-            webSettings.loadWithOverviewMode = true
-            webSettings.setSupportMultipleWindows(false)
-            webSettings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+            WifiPortalHelper.configurePortalWebView(this)
+            onResume()
+            resumeTimers()
 
             webChromeClient = object : WebChromeClient() {
                 override fun onProgressChanged(view: WebView?, newProgress: Int) {
@@ -284,17 +291,8 @@ class SilentPortalLoginService :
                 ): Boolean {
                     val alertText = message?.replace(Regex("\\s+"), " ")?.trim().orEmpty()
                     result?.confirm()
-                    if (hasSubmittedCode && alertText.isNotBlank() && !isTerminalState) {
-                        val lower = alertText.lowercase()
-                        val looksPurelyPositive = (
-                            lower.contains("تم تسجيل الدخول") ||
-                                lower.contains("تم الاتصال") ||
-                                lower.contains("logged in") ||
-                                lower.contains("success")
-                            ) && !containsNegativeHint(lower)
-                        if (!looksPurelyPositive) {
-                            handleError(alertText)
-                        }
+                    if (hasSubmittedCode && alertText.isNotBlank()) {
+                        capturedJsAlert = alertText
                     }
                     return true
                 }
@@ -327,26 +325,54 @@ class SilentPortalLoginService :
                 override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                     super.onPageStarted(view, url, favicon)
                     isPageLoading = true
+                    if (isVerificationReloading) {
+                        hasStartedVerificationReload = true
+                    }
+                    if (!url.isNullOrBlank()) {
+                        currentUrl = url
+                        if (initialLoginUrl == null && !WifiPortalHelper.isBalanceOrStatusUrl(url)) {
+                            initialLoginUrl = url
+                        }
+                    }
+                }
+
+                override fun onFormResubmission(
+                    view: WebView?,
+                    dontResend: Message?,
+                    resend: Message?
+                ) {
+                    // During verification reload, convert POST resubmission into a fresh GET reload
+                    // so MikroTik returns the current live status/login page instead of double-POSTing.
+                    dontResend?.sendToTarget()
+                    if (isVerificationReloading && view != null) {
+                        val target = view.url?.takeIf {
+                            it.startsWith("http", ignoreCase = true) &&
+                                !it.startsWith(WifiPortalHelper.CAPTIVE_PROBE_URL, ignoreCase = true)
+                        } ?: WifiPortalHelper.resolvePortalStartUrl(this@SilentPortalLoginService)
+                        view.post { view.loadUrl(target) }
+                    }
                 }
 
                 override fun onPageFinished(view: WebView?, url: String?) {
                     super.onPageFinished(view, url)
                     isPageLoading = false
+                    if (!url.isNullOrBlank()) {
+                        currentUrl = url
+                    }
                     if (isTerminalState) return
 
-                    // Keep window.alert interceptor active on any freshly loaded page
-                    view?.evaluateJavascript(WifiPortalHelper.buildPrepareSilentSessionScript(), null)
-
                     if (isVerificationReloading) {
-                        reloadFinishedSignal?.complete(url.orEmpty())
+                        if (hasStartedVerificationReload) {
+                            reloadFinishedSignal?.complete(url.orEmpty())
+                        }
                         return
                     }
 
+                    // Install non-blocking alert hook + pre-submit snapshot in FIFO order
+                    view?.evaluateJavascript(WifiPortalHelper.buildPrepareSilentSessionScript(), null)
+
                     if (!hasSubmittedCode) {
                         tryInjectSilentCode(view)
-                    } else {
-                        // Inspect immediately after post-submit redirect/reload for any server-side error
-                        inspectForImmediateErrors(view)
                     }
                 }
 
@@ -389,8 +415,8 @@ class SilentPortalLoginService :
                     FrameLayout.LayoutParams.MATCH_PARENT
                 )
             )
-            // Keep alpha = 0f at WindowManager level (invisible on screen) while
-            // CSS computed styles inside the WebView retain opacity: 1 and real viewport bounds.
+            // Keep alpha = 0f at WindowManager level (hidden off user view) while
+            // CSS computed styles inside the WebView preserve real viewport bounds.
             val hiddenParams = WindowManager.LayoutParams(
                 viewportWidthPx,
                 viewportHeightPx,
@@ -408,7 +434,7 @@ class SilentPortalLoginService :
             hiddenWebContainer = container
             runCatching { windowManager?.addView(container, hiddenParams) }
         } else {
-            // Without overlay permission, assign explicit offscreen dimensions so DOM elements have rect > 0.
+            // Without overlay permission, assign explicit viewport bounds so DOM elements have rect > 0.
             wv.measure(
                 View.MeasureSpec.makeMeasureSpec(viewportWidthPx, View.MeasureSpec.EXACTLY),
                 View.MeasureSpec.makeMeasureSpec(viewportHeightPx, View.MeasureSpec.EXACTLY)
@@ -419,78 +445,97 @@ class SilentPortalLoginService :
         wv.loadUrl(startUrl)
     }
 
+    /**
+     * Exact same fast code-filling and login-clicking logic used by Preview Login (PortalBrowserActivity).
+     */
     private fun tryInjectSilentCode(view: WebView?) {
         if (isTerminalState || hasSubmittedCode) return
         val wv = view ?: return
         if (injectionAttempts >= 3) return
 
         injectionAttempts++
-        // Install alert hook and capture pre-submit DOM lines first, then inject and click login
-        wv.evaluateJavascript(WifiPortalHelper.buildPrepareSilentSessionScript()) {
+        val script = WifiPortalHelper.buildAutoFillAndSubmitScript(
+            code = activeCode,
+            autoClick = true
+        )
+        wv.evaluateJavascript(script) { raw ->
             if (isTerminalState || hasSubmittedCode) return@evaluateJavascript
-            val script = WifiPortalHelper.buildAutoFillAndSubmitScript(
-                code = activeCode,
-                autoClick = true
-            )
-            wv.evaluateJavascript(script) { raw ->
-                if (isTerminalState) return@evaluateJavascript
-                val json = parseJsonFromJs(raw) ?: return@evaluateJavascript
-                val filled = json.optBoolean("filled", false)
-                val submitted = json.optBoolean("submitted", false)
+            val json = parseJsonFromJs(raw) ?: return@evaluateJavascript
+            val filled = json.optBoolean("filled", false)
+            val submitted = json.optBoolean("submitted", false)
 
-                if (filled && submitted) {
-                    hasSubmittedCode = true
-                    startTenSecondMonitorAndVerify(wv)
-                } else if (filled && !submitted && !isPageLoading && injectionAttempts >= 3) {
+            if (filled && submitted) {
+                hasSubmittedCode = true
+                startThreeSecondWaitAndForceReload(wv)
+            } else if (filled && !submitted) {
+                if (!isPageLoading && injectionAttempts >= 3) {
                     CardDispatchCoordinator.copyToClipboard(
                         this@SilentPortalLoginService,
                         activeCode,
                         showToast = false
                     )
                     handleError("تم تعبئة الكود لكن تعذر الضغط على زر الدخول تلقائياً")
-                } else if (!filled && !isPageLoading && injectionAttempts >= 3) {
-                    CardDispatchCoordinator.copyToClipboard(
-                        this@SilentPortalLoginService,
-                        activeCode,
-                        showToast = false
-                    )
-                    handleError("لم يُعثر على حقل الكرت في البوابة — تم نسخ الكود ($activeCode)")
+                } else if (!isPageLoading) {
+                    scheduleRetryInject(wv)
+                }
+            } else if (!isPageLoading) {
+                if (injectionAttempts >= 3) {
+                    // Check if the portal already opened a status page directly (e.g. MAC auto-login)
+                    lifecycleScope.launch {
+                        val snap = evaluateInspectorOnce(wv)
+                        val alreadyStatus = snap != null &&
+                            !snap.optBoolean("hasLoginInput", true) &&
+                            (
+                                snap.optBoolean("hasLogoutButton", false) ||
+                                    WifiPortalHelper.isBalanceOrStatusUrl(snap.optString("url", currentUrl))
+                                )
+                        if (alreadyStatus && !isTerminalState) {
+                            verifyPostReloadState(wv, null)
+                        } else if (!isTerminalState) {
+                            CardDispatchCoordinator.copyToClipboard(
+                                this@SilentPortalLoginService,
+                                activeCode,
+                                showToast = false
+                            )
+                            handleError("لم يُعثر على حقل الكرت في البوابة — تم نسخ الكود ($activeCode)")
+                        }
+                    }
+                } else {
+                    scheduleRetryInject(wv)
                 }
             }
         }
     }
 
-    /**
-     * Step 1 & Step 2 of the Real DOM & Response Inspector:
-     * - Monitor DOM & window.alert every 500ms for 10 seconds to catch any immediate error verbatim.
-     * - If 10 seconds elapse without an error, trigger a background reload of the portal page
-     *   and verify actual logged-in status / internet connectivity on the reloaded page.
-     */
-    private fun startTenSecondMonitorAndVerify(wv: WebView) {
-        monitoringJob?.cancel()
-        monitoringJob = lifecycleScope.launch {
-            val totalSteps = (MONITOR_WINDOW_MS / MONITOR_POLL_INTERVAL_MS).toInt()
-            for (step in 1..totalSteps) {
-                delay(MONITOR_POLL_INTERVAL_MS)
-                if (isTerminalState) return@launch
-
-                if (step == 6) {
-                    CardDispatchCoordinator.updateSilentLoginState(
-                        SilentLoginState.Connecting(
-                            code = activeCode,
-                            networkName = activeNetworkName,
-                            phaseText = "⏳ جاري قراءة رد البوابة..."
-                        )
-                    )
-                }
-
-                inspectForImmediateErrors(wv)
+    private fun scheduleRetryInject(wv: WebView) {
+        retryInjectJob?.cancel()
+        retryInjectJob = lifecycleScope.launch {
+            delay(350L)
+            if (!isTerminalState && !hasSubmittedCode && !isPageLoading) {
+                tryInjectSilentCode(wv)
             }
+        }
+    }
 
+    /**
+     * Strict 3-second rule + Forced Real Reload:
+     * 1) Wait exactly 3 seconds after programmatic login submission.
+     * 2) Snapshot pre-reload DOM state silently (only to preserve any literal error text in case
+     *    a MikroTik error disappears upon GET reload), without interrupting the reload.
+     * 3) Force a real uncached WebView reload (webView.reload()) to pull live server state.
+     * 4) Inspect the reloaded DOM & real status/balance/errors.
+     */
+    private fun startThreeSecondWaitAndForceReload(wv: WebView) {
+        reloadFlowJob?.cancel()
+        reloadFlowJob = lifecycleScope.launch {
+            delay(POST_SUBMIT_WAIT_MS)
             if (isTerminalState) return@launch
 
-            // 10 seconds elapsed with no error -> Reload the portal page in background to confirm real state
+            val preReloadSnapshot = evaluateInspectorOnce(wv)
+            if (isTerminalState) return@launch
+
             isVerificationReloading = true
+            hasStartedVerificationReload = false
             CardDispatchCoordinator.updateSilentLoginState(
                 SilentLoginState.Connecting(
                     code = activeCode,
@@ -503,10 +548,11 @@ class SilentPortalLoginService :
             val signal = CompletableDeferred<String>()
             reloadFinishedSignal = signal
 
-            val currentUrl = wv.url.orEmpty()
-            if (currentUrl.isNotBlank() &&
-                !currentUrl.equals("about:blank", ignoreCase = true) &&
-                !currentUrl.startsWith(WifiPortalHelper.CAPTIVE_PROBE_URL, ignoreCase = true)
+            wv.settings.cacheMode = WebSettings.LOAD_NO_CACHE
+            val liveUrl = wv.url.orEmpty()
+            if (liveUrl.isNotBlank() &&
+                !liveUrl.equals("about:blank", ignoreCase = true) &&
+                !liveUrl.startsWith(WifiPortalHelper.CAPTIVE_PROBE_URL, ignoreCase = true)
             ) {
                 wv.reload()
             } else {
@@ -516,43 +562,45 @@ class SilentPortalLoginService :
             withTimeoutOrNull(RELOAD_WAIT_TIMEOUT_MS) {
                 signal.await()
             }
-            // Allow post-reload scripts/tables a moment to settle
-            delay(500L)
+            wv.settings.cacheMode = WebSettings.LOAD_DEFAULT
+            delay(POST_RELOAD_SETTLE_MS)
             if (isTerminalState) return@launch
 
-            verifyPostReloadState(wv)
+            verifyPostReloadState(wv, preReloadSnapshot)
         }
     }
 
-    private fun inspectForImmediateErrors(wv: WebView?) {
-        if (isTerminalState || isVerificationReloading || wv == null) return
+    private suspend fun evaluateInspectorOnce(wv: WebView): JSONObject? {
+        val signal = CompletableDeferred<JSONObject?>()
         wv.evaluateJavascript(WifiPortalHelper.buildSilentInspectorScript()) { raw ->
-            if (isTerminalState || isVerificationReloading) return@evaluateJavascript
-            val json = parseJsonFromJs(raw) ?: return@evaluateJavascript
-            val alertMessage = json.optString("alertMessage", "").trim()
-            val errorMessage = json.optString("errorMessage", "").trim()
+            signal.complete(parseJsonFromJs(raw))
+        }
+        return withTimeoutOrNull(3_000L) { signal.await() }
+    }
 
-            val literalError = errorMessage.ifBlank { alertMessage }
-            if (literalError.isNotBlank()) {
-                handleError(literalError)
+    private suspend fun verifyPostReloadState(wv: WebView, preReloadJson: JSONObject?) {
+        if (isTerminalState) return
+
+        var json = evaluateInspectorOnce(wv)
+        if (isTerminalState) return
+
+        var pageUrl = json?.optString("url", wv.url.orEmpty()).orEmpty()
+        // Stock MikroTik /alogin.html redirects to /status via meta-refresh; wait briefly to capture balance if so
+        if (pageUrl.contains("alogin", ignoreCase = true) &&
+            json?.optString("remainingBalanceRaw", "").isNullOrBlank()
+        ) {
+            delay(1_500L)
+            if (isTerminalState) return
+            val updated = evaluateInspectorOnce(wv)
+            if (updated != null) {
+                json = updated
+                pageUrl = updated.optString("url", wv.url.orEmpty())
             }
         }
-    }
-
-    private suspend fun verifyPostReloadState(wv: WebView) {
-        if (isTerminalState) return
-
-        val inspectorSignal = CompletableDeferred<JSONObject?>()
-        wv.evaluateJavascript(WifiPortalHelper.buildSilentInspectorScript()) { raw ->
-            inspectorSignal.complete(parseJsonFromJs(raw))
-        }
-        val json = withTimeoutOrNull(3_000L) { inspectorSignal.await() }
-        if (isTerminalState) return
 
         val hasLoginInput = json?.optBoolean("hasLoginInput", true) ?: true
         val hasLogoutButton = json?.optBoolean("hasLogoutButton", false) ?: false
         val hasBalanceKeywords = json?.optBoolean("hasBalanceKeywords", false) ?: false
-        val hasErrorKeywords = json?.optBoolean("hasErrorKeywords", false) ?: false
         val errorMessage = json?.optString("errorMessage", "")?.trim().orEmpty()
         val alertMessage = json?.optString("alertMessage", "")?.trim().orEmpty()
         val statusDetails = json?.optString("statusDetails", "")?.trim().orEmpty()
@@ -560,37 +608,58 @@ class SilentPortalLoginService :
         val remainingTimeRaw = json?.optString("remainingTimeRaw", "")?.trim().orEmpty()
         val balanceText = WifiPortalHelper.formatExtractedBalance(remainingBalanceRaw)
         val timeLeftText = WifiPortalHelper.formatExtractedTimeLeft(remainingTimeRaw)
-        val pageUrl = json?.optString("url", wv.url.orEmpty()).orEmpty()
-
-        val literalError = errorMessage.ifBlank { alertMessage }
-        if (literalError.isNotBlank()) {
-            handleError(literalError)
-            return
-        }
-
-        if (hasErrorKeywords) {
-            handleError("⚠️ لم يتم تسجيل الدخول، يرجى التحقق من الكرت أو الشبكة")
-            return
-        }
 
         val urlLooksLikeStatus = WifiPortalHelper.isBalanceOrStatusUrl(pageUrl)
-        val hasStatusPageDom = hasLogoutButton || hasBalanceKeywords || statusDetails.isNotBlank()
+        val movedAwayFromLoginUrl = !initialLoginUrl.isNullOrBlank() &&
+            pageUrl.isNotBlank() &&
+            !pageUrl.equals(initialLoginUrl, ignoreCase = true) &&
+            !pageUrl.contains("/login", ignoreCase = true)
+        val hasStatusSignals = hasLogoutButton ||
+            urlLooksLikeStatus ||
+            hasBalanceKeywords ||
+            balanceText.isNotBlank() ||
+            timeLeftText.isNotBlank() ||
+            movedAwayFromLoginUrl
 
-        if (hasLoginInput && !hasLogoutButton) {
-            // Reloaded page is still asking for voucher code login
-            handleError("⚠️ لم يتم تسجيل الدخول، يرجى التحقق من الكرت أو الشبكة")
-            return
-        }
-
-        val realInternetConfirmed = WifiPortalHelper.checkRealInternetAccess(this)
-        if (isTerminalState) return
-
-        if ((urlLooksLikeStatus || hasStatusPageDom || realInternetConfirmed) && !hasLoginInput) {
+        // 1. Real Status / Logged-In Page check FIRST (never fail a valid status page)
+        if ((!hasLoginInput && hasStatusSignals) || (hasLogoutButton && urlLooksLikeStatus)) {
             handleSuccess(
                 balanceText = balanceText,
                 timeLeftText = timeLeftText,
                 statusDetails = statusDetails
             )
+            return
+        }
+
+        // 2. If login input is gone, confirm via real end-to-end internet probe
+        if (!hasLoginInput) {
+            val realInternetConfirmed = WifiPortalHelper.checkRealInternetAccess(this)
+            if (isTerminalState) return
+            if (realInternetConfirmed) {
+                handleSuccess(
+                    balanceText = balanceText,
+                    timeLeftText = timeLeftText,
+                    statusDetails = statusDetails
+                )
+                return
+            }
+        }
+
+        // 3. Otherwise login did not succeed -> report exact verbatim error from the page
+        val preReloadError = if (preReloadJson != null && !preReloadJson.optBoolean("hasLogoutButton", false)) {
+            preReloadJson.optString("errorMessage", "").trim()
+                .ifBlank { preReloadJson.optString("alertMessage", "").trim() }
+        } else {
+            ""
+        }
+
+        val literalError = errorMessage
+            .ifBlank { alertMessage }
+            .ifBlank { preReloadError }
+            .ifBlank { capturedJsAlert }
+
+        if (literalError.isNotBlank()) {
+            handleError(literalError)
         } else {
             handleError("⚠️ لم يتم تسجيل الدخول، يرجى التحقق من الكرت أو الشبكة")
         }
@@ -604,7 +673,8 @@ class SilentPortalLoginService :
         if (isTerminalState) return
         isTerminalState = true
         timeoutJob?.cancel()
-        monitoringJob?.cancel()
+        reloadFlowJob?.cancel()
+        retryInjectJob?.cancel()
 
         val hasBalanceInfo = balanceText.isNotBlank() || timeLeftText.isNotBlank()
         val successTitle = if (hasBalanceInfo) {
@@ -741,7 +811,8 @@ class SilentPortalLoginService :
         if (isTerminalState) return
         isTerminalState = true
         timeoutJob?.cancel()
-        monitoringJob?.cancel()
+        reloadFlowJob?.cancel()
+        retryInjectJob?.cancel()
 
         CardDispatchCoordinator.updateSilentLoginState(
             SilentLoginState.Error(code = activeCode, message = message)
@@ -771,14 +842,6 @@ class SilentPortalLoginService :
         return runCatching { JSONObject(cleaned) }.getOrNull()
     }
 
-    private fun containsNegativeHint(lower: String): Boolean {
-        return listOf(
-            "خطأ", "خاطئ", "غير صحيح", "منتهي", "انتهى", "انتهت", "نفذ", "نفاد",
-            "مستخدم", "محظور", "معطل", "فشل", "error", "invalid", "expired", "wrong",
-            "failed", "limit", "already", "denied", "not found"
-        ).any { lower.contains(it) }
-    }
-
     private fun destroyHiddenWebViewOnly() {
         webView?.let { wv ->
             runCatching {
@@ -795,7 +858,8 @@ class SilentPortalLoginService :
 
     override fun onDestroy() {
         timeoutJob?.cancel()
-        monitoringJob?.cancel()
+        reloadFlowJob?.cancel()
+        retryInjectJob?.cancel()
         autoFinishJob?.cancel()
         reloadFinishedSignal?.cancel()
         mainHandler.removeCallbacksAndMessages(null)
@@ -814,10 +878,10 @@ class SilentPortalLoginService :
         const val EXTRA_NETWORK_NAME = "extra_network_name"
         private const val NOTIFICATION_ID = 4003
         private const val RESULT_NOTIFICATION_ID = 4004
-        private const val MONITOR_WINDOW_MS = 10_000L
-        private const val MONITOR_POLL_INTERVAL_MS = 500L
+        private const val POST_SUBMIT_WAIT_MS = 3_000L
+        private const val POST_RELOAD_SETTLE_MS = 250L
         private const val RELOAD_WAIT_TIMEOUT_MS = 6_000L
-        private const val LOGIN_TIMEOUT_MS = 32_000L
+        private const val LOGIN_TIMEOUT_MS = 25_000L
         private const val SUCCESS_DISMISS_DELAY_MS = 6_000L
         private const val ERROR_DISMISS_DELAY_MS = 6_000L
     }

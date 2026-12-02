@@ -73,10 +73,14 @@ class WifiPortalHelperTest {
         assertTrue(script.contains(".notice"))
         assertTrue(script.contains(".msg"))
         assertTrue(script.contains("isReddishColor"))
+        assertTrue(script.contains("isConfirmedStatusDom"))
         assertTrue(script.contains("مستخدم في"))
         assertTrue(script.contains("جهاز آخر"))
         assertTrue(script.contains("limit reached"))
-        assertTrue(script.contains("uptime"))
+        assertTrue(script.contains("uptime limit"))
+        assertTrue(script.contains("out of credit"))
+        assertFalse(script.contains("'اسم المستخدم'"))
+        assertFalse(script.contains("'رصيدك'"))
     }
 
     @Test
