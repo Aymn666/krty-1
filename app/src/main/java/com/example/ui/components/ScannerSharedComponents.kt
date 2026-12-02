@@ -51,6 +51,7 @@ import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.QrCode2
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.WarningAmber
@@ -87,6 +88,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.TextStyle
@@ -101,6 +104,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleOwner
 import com.example.ocr.OcrAnalyzer
 import com.example.ocr.OcrScanState
+import com.example.service.CardDispatchCoordinator
 import com.example.service.ViewfinderOverlay
 import com.example.ui.theme.CyanSecondary
 import com.example.ui.theme.DeepNavySurface
@@ -108,6 +112,7 @@ import com.example.ui.theme.ElevatedNavyCard
 import com.example.ui.theme.EmeraldPrimary
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.theme.MidnightBg
+import com.example.utils.QrBeamCodec
 import kotlinx.coroutines.delay
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.TimeUnit
@@ -317,14 +322,21 @@ fun ScannedCodeReviewPanel(
     alternatives: List<String>,
     sourceLabel: String,
     rescanLabel: String = "إعادة المسح",
+    networkName: String = "",
+    onShareBeam: ((String) -> Unit)? = null,
     onSilentLogin: ((String) -> Unit)? = null,
     onConnectDirect: (String) -> Unit,
     onCopyOnly: (String) -> Unit,
     onRescan: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    var editedCode by androidx.compose.runtime.saveable.rememberSaveable(initialCode) { mutableStateOf(initialCode) }
+    val context = LocalContext.current
+    var editedCode by rememberSaveable(initialCode) { mutableStateOf(initialCode) }
+    var showLocalBeamModal by rememberSaveable { mutableStateOf(false) }
     val trimmedCode = editedCode.trim()
+    val resolvedNetwork = remember(networkName) {
+        networkName.trim().ifBlank { CardDispatchCoordinator.detectedNetworkName.value }
+    }
     val confidencePct = (confidence.coerceIn(0f, 1f) * 100f).roundToInt()
 
     val codeFormatDescription = remember(trimmedCode) {
@@ -598,21 +610,63 @@ fun ScannedCodeReviewPanel(
                     }
                 }
 
-                OutlinedButton(
-                    onClick = onRescan,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(48.dp)
-                        .testTag("review_rescan_button"),
-                    shape = RoundedCornerShape(14.dp)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Icon(
-                        imageVector = Icons.Default.Refresh,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(rescanLabel, fontWeight = FontWeight.SemiBold)
+                    FilledTonalButton(
+                        onClick = {
+                            if (trimmedCode.isNotEmpty()) {
+                                if (onShareBeam != null) {
+                                    onShareBeam(trimmedCode)
+                                } else {
+                                    showLocalBeamModal = true
+                                }
+                            }
+                        },
+                        enabled = trimmedCode.isNotEmpty(),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp)
+                            .testTag("review_share_beam_button"),
+                        shape = RoundedCornerShape(14.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.QrCode2,
+                            contentDescription = null,
+                            tint = CyanSecondary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = "مشاركة الكرت 🔗",
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+
+                    OutlinedButton(
+                        onClick = onRescan,
+                        modifier = Modifier
+                            .weight(0.85f)
+                            .height(48.dp)
+                            .testTag("review_rescan_button"),
+                        shape = RoundedCornerShape(14.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Refresh,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = rescanLabel,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 }
             } else {
                 // Primary Direct Connect CTA
@@ -690,8 +744,45 @@ fun ScannedCodeReviewPanel(
                         Text(rescanLabel, fontWeight = FontWeight.SemiBold)
                     }
                 }
+
+                FilledTonalButton(
+                    onClick = {
+                        if (trimmedCode.isNotEmpty()) {
+                            if (onShareBeam != null) {
+                                onShareBeam(trimmedCode)
+                            } else {
+                                showLocalBeamModal = true
+                            }
+                        }
+                    },
+                    enabled = trimmedCode.isNotEmpty(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("review_share_beam_button"),
+                    shape = RoundedCornerShape(14.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.QrCode2,
+                        contentDescription = null,
+                        tint = CyanSecondary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("مشاركة الكرت 🔗", fontWeight = FontWeight.SemiBold)
+                }
             }
         }
+    }
+
+    if (showLocalBeamModal && onShareBeam == null && trimmedCode.isNotEmpty()) {
+        CardBeamQrModal(
+            code = trimmedCode,
+            networkName = resolvedNetwork,
+            onCopyCode = { onCopyOnly(it) },
+            onShareText = { c, n -> QrBeamCodec.shareCardAsText(context, c, n) },
+            onDismiss = { showLocalBeamModal = false }
+        )
     }
 }
 

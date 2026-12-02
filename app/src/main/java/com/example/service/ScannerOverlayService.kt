@@ -106,6 +106,7 @@ import com.example.R
 import com.example.ocr.OcrAnalyzer
 import com.example.ocr.OcrScanState
 import com.example.ui.components.CameraScannerViewfinderBox
+import com.example.ui.components.CardBeamQrModal
 import com.example.ui.components.ScannedCodeReviewPanel
 import com.example.ui.theme.AmberWarning
 import com.example.ui.theme.CyanSecondary
@@ -116,6 +117,7 @@ import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.theme.KartiTheme
 import com.example.ui.theme.MidnightBg
 import com.example.utils.PermissionHelper
+import com.example.utils.QrBeamCodec
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import java.util.concurrent.Executors
@@ -135,6 +137,7 @@ class ScannerOverlayService :
 
     private var windowManager: WindowManager? = null
     private var composeView: ComposeView? = null
+    private var overlayLayoutParams: WindowManager.LayoutParams? = null
     private val mainHandler = Handler(Looper.getMainLooper())
 
     override fun onCreate() {
@@ -203,6 +206,9 @@ class ScannerOverlayService :
                             vibrationEnabled = vibrationEnabled,
                             lifecycleOwner = this@ScannerOverlayService,
                             onClose = { closeOverlayImmediately() },
+                            onOverlayBrightnessChange = { maxBrightness ->
+                                setOverlayMaxBrightness(maxBrightness)
+                            },
                             onCodeLockedAndAutoFillReady = { code, confidence ->
                                 mainHandler.postDelayed({
                                     closeOverlayImmediately()
@@ -232,7 +238,19 @@ class ScannerOverlayService :
         }
 
         composeView = view
+        overlayLayoutParams = params
         runCatching { windowManager?.addView(view, params) }
+    }
+
+    private fun setOverlayMaxBrightness(enabled: Boolean) {
+        val view = composeView ?: return
+        val params = overlayLayoutParams ?: return
+        params.screenBrightness = if (enabled) {
+            WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_FULL
+        } else {
+            WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+        }
+        runCatching { windowManager?.updateViewLayout(view, params) }
     }
 
     private fun closeOverlayImmediately() {
@@ -241,6 +259,7 @@ class ScannerOverlayService :
             runCatching { windowManager?.removeViewImmediate(view) }
         }
         composeView = null
+        overlayLayoutParams = null
         stopSelf()
     }
 
@@ -251,6 +270,7 @@ class ScannerOverlayService :
             runCatching { windowManager?.removeViewImmediate(view) }
         }
         composeView = null
+        overlayLayoutParams = null
         store.clear()
         super.onDestroy()
     }
@@ -266,6 +286,7 @@ fun ScannerOverlayContent(
     vibrationEnabled: Boolean,
     lifecycleOwner: androidx.lifecycle.LifecycleOwner,
     onClose: () -> Unit,
+    onOverlayBrightnessChange: (Boolean) -> Unit = {},
     onCodeLockedAndAutoFillReady: (String, Float) -> Unit
 ) {
     val context = LocalContext.current
@@ -276,6 +297,7 @@ fun ScannerOverlayContent(
     var showAccessibilityFallback by remember { mutableStateOf(false) }
     var vibratedCode by remember { mutableStateOf<String?>(null) }
     var fallbackCode by remember { mutableStateOf<String?>(null) }
+    var beamShareCode by remember { mutableStateOf<String?>(null) }
 
     val cameraExecutor = remember { Executors.newSingleThreadExecutor() }
     val ocrAnalyzer = remember {
@@ -319,12 +341,12 @@ fun ScannerOverlayContent(
         modifier = Modifier
             .fillMaxSize()
             .background(Color.Black.copy(alpha = 0.72f))
-            .imePadding()
-            .padding(horizontal = 16.dp, vertical = 24.dp),
+            .imePadding(),
         contentAlignment = Alignment.Center
     ) {
         Surface(
             modifier = Modifier
+                .padding(horizontal = 16.dp, vertical = 24.dp)
                 .fillMaxWidth()
                 .widthIn(max = 520.dp)
                 .border(1.dp, EmeraldPrimary.copy(alpha = 0.35f), RoundedCornerShape(24.dp)),
@@ -430,6 +452,10 @@ fun ScannerOverlayContent(
                         confidence = activeLocked.confidence,
                         alternatives = activeLocked.alternatives,
                         sourceLabel = activeLocked.sourceLabel,
+                        networkName = detectedNetwork,
+                        onShareBeam = { finalCode ->
+                            beamShareCode = finalCode
+                        },
                         onSilentLogin = { finalCode ->
                             CardDispatchCoordinator.startSilentLogin(
                                 context = context,
@@ -567,6 +593,24 @@ fun ScannerOverlayContent(
                     }
                 }
             }
+        }
+
+        val shareCode = beamShareCode
+        if (shareCode != null) {
+            CardBeamQrModal(
+                code = shareCode,
+                networkName = detectedNetwork,
+                onCopyCode = { finalCode ->
+                    CardDispatchCoordinator.copyToClipboard(
+                        context = context,
+                        code = finalCode,
+                        showToast = true
+                    )
+                },
+                onShareText = { c, n -> QrBeamCodec.shareCardAsText(context, c, n) },
+                onDismiss = { beamShareCode = null },
+                onOverlayBrightnessChange = onOverlayBrightnessChange
+            )
         }
     }
 }

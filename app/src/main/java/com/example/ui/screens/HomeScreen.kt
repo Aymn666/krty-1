@@ -30,6 +30,7 @@ import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.NotificationsNone
 import androidx.compose.material.icons.filled.OpenInBrowser
+import androidx.compose.material.icons.filled.QrCode2
 import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.WarningAmber
 import androidx.compose.material.icons.filled.Wifi
@@ -58,6 +59,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
@@ -69,6 +71,7 @@ import com.example.R
 import com.example.data.local.KartiSettings
 import com.example.service.AutoFillStatus
 import com.example.ui.MainUiState
+import com.example.ui.components.CardBeamQrModal
 import com.example.ui.theme.AmberWarning
 import com.example.ui.theme.CyanSecondary
 import com.example.ui.theme.DeepNavySurface
@@ -76,6 +79,7 @@ import com.example.ui.theme.ElevatedNavyCard
 import com.example.ui.theme.EmeraldPrimary
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.theme.MidnightBg
+import com.example.utils.QrBeamCodec
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -97,9 +101,21 @@ fun HomeScreen(
     onOpenCaptivePortal: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val context = LocalContext.current
     var showAccessibilityGuide by remember { mutableStateOf(false) }
     var showOverlayGuide by remember { mutableStateOf(false) }
     var showOverlayBlockedDialog by remember { mutableStateOf(false) }
+    var beamShareTarget by remember { mutableStateOf<Pair<String, String>?>(null) }
+
+    beamShareTarget?.let { (shareCode, shareNet) ->
+        CardBeamQrModal(
+            code = shareCode,
+            networkName = shareNet,
+            onCopyCode = { onCopyCode(it) },
+            onShareText = { c, n -> QrBeamCodec.shareCardAsText(context, c, n) },
+            onDismiss = { beamShareTarget = null }
+        )
+    }
 
     if (showOverlayBlockedDialog) {
         OverlayBlockedDialog(
@@ -241,7 +257,10 @@ fun HomeScreen(
                 uiState.settings.lastTimeLeftText.isNotBlank()
             ) {
                 item {
-                    LastRecordedBalanceCard(settings = uiState.settings)
+                    LastRecordedBalanceCard(
+                        settings = uiState.settings,
+                        onShareBeam = { c, n -> beamShareTarget = c to n }
+                    )
                 }
             }
 
@@ -255,6 +274,7 @@ fun HomeScreen(
                         pendingCode = code,
                         onCopy = { c -> onCopyCode(c) },
                         onOpenPortal = onOpenCaptivePortal,
+                        onShareBeam = { c -> beamShareTarget = c to uiState.detectedNetwork },
                         onEnableAccessibility = onOpenAccessibilitySettings
                     )
                 }
@@ -484,6 +504,7 @@ private fun HeroBannerCard(
 @Composable
 private fun LastRecordedBalanceCard(
     settings: KartiSettings,
+    onShareBeam: (String, String) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val formattedUpdatedAt = remember(settings.lastBalanceUpdatedAt) {
@@ -605,6 +626,28 @@ private fun LastRecordedBalanceCard(
                     }
                 }
             }
+
+            if (settings.lastBalanceCode.isNotBlank()) {
+                FilledTonalButton(
+                    onClick = {
+                        onShareBeam(settings.lastBalanceCode, settings.lastBalanceNetwork)
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("home_balance_share_button"),
+                    shape = RoundedCornerShape(14.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.QrCode2,
+                        contentDescription = null,
+                        tint = CyanSecondary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("مشاركة الكرت 🔗", fontWeight = FontWeight.SemiBold)
+                }
+            }
         }
     }
 }
@@ -615,6 +658,7 @@ private fun DispatchStatusCard(
     pendingCode: String?,
     onCopy: (String) -> Unit,
     onOpenPortal: () -> Unit,
+    onShareBeam: (String) -> Unit,
     onEnableAccessibility: () -> Unit
 ) {
     val activeCode = when (status) {
@@ -704,6 +748,24 @@ private fun DispatchStatusCard(
                     Spacer(modifier = Modifier.width(6.dp))
                     Text("فتح البوابة")
                 }
+            }
+
+            FilledTonalButton(
+                onClick = { onShareBeam(activeCode) },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp)
+                    .testTag("status_share_beam_button"),
+                shape = RoundedCornerShape(14.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.QrCode2,
+                    contentDescription = null,
+                    tint = CyanSecondary,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text("مشاركة الكرت 🔗", fontWeight = FontWeight.SemiBold)
             }
 
             if (status is AutoFillStatus.AccessibilityDisabled) {

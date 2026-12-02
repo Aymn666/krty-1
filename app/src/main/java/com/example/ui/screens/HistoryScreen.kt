@@ -25,6 +25,7 @@ import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.OpenInBrowser
 import androidx.compose.material.icons.filled.QrCode2
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -47,6 +48,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
@@ -55,11 +57,13 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.data.local.CardScanEntity
+import com.example.ui.components.CardBeamQrModal
 import com.example.ui.theme.CyanSecondary
 import com.example.ui.theme.DeepNavySurface
 import com.example.ui.theme.EmeraldPrimary
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.theme.MidnightBg
+import com.example.utils.QrBeamCodec
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -73,7 +77,19 @@ fun HistoryScreen(
     onClearAll: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val context = LocalContext.current
     var showClearDialog by remember { mutableStateOf(false) }
+    var beamShareCard by remember { mutableStateOf<CardScanEntity?>(null) }
+
+    beamShareCard?.let { selected ->
+        CardBeamQrModal(
+            code = selected.cardCode,
+            networkName = selected.networkName,
+            onCopyCode = { onCopyCode(it) },
+            onShareText = { c, n -> QrBeamCodec.shareCardAsText(context, c, n) },
+            onDismiss = { beamShareCard = null }
+        )
+    }
 
     if (showClearDialog) {
         AlertDialog(
@@ -177,6 +193,7 @@ fun HistoryScreen(
                         card = card,
                         onCopy = { onCopyCode(card.cardCode) },
                         onReDispatch = { onReDispatchCode(card.cardCode) },
+                        onShareBeam = { beamShareCard = card },
                         onDelete = { onDeleteCard(card.id) }
                     )
                 }
@@ -190,6 +207,7 @@ private fun HistoryCardItem(
     card: CardScanEntity,
     onCopy: () -> Unit,
     onReDispatch: () -> Unit,
+    onShareBeam: () -> Unit,
     onDelete: () -> Unit
 ) {
     val dateStr = remember(card.scannedAt) {
@@ -249,17 +267,32 @@ private fun HistoryCardItem(
                     }
                 }
 
-                IconButton(
-                    onClick = onDelete,
-                    modifier = Modifier
-                        .size(48.dp)
-                        .testTag("delete_card_${card.id}")
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.DeleteOutline,
-                        contentDescription = "حذف الكرت",
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(
+                        onClick = onShareBeam,
+                        modifier = Modifier
+                            .size(48.dp)
+                            .testTag("share_card_${card.id}")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Share,
+                            contentDescription = "مشاركة الكرت",
+                            tint = CyanSecondary
+                        )
+                    }
+
+                    IconButton(
+                        onClick = onDelete,
+                        modifier = Modifier
+                            .size(48.dp)
+                            .testTag("delete_card_${card.id}")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.DeleteOutline,
+                            contentDescription = "حذف الكرت",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
                 }
             }
 

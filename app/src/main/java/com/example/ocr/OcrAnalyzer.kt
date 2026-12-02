@@ -9,7 +9,12 @@ import androidx.annotation.OptIn
 import androidx.camera.core.ExperimentalGetImage
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
+import com.example.utils.QrBeamCodec
 import com.google.android.gms.tasks.Tasks
+import com.google.mlkit.vision.barcode.BarcodeScanner
+import com.google.mlkit.vision.barcode.BarcodeScannerOptions
+import com.google.mlkit.vision.barcode.BarcodeScanning
+import com.google.mlkit.vision.barcode.common.Barcode
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.Text
 import com.google.mlkit.vision.text.TextRecognition
@@ -28,6 +33,11 @@ class OcrAnalyzer(
 ) : ImageAnalysis.Analyzer {
 
     private val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+    private val barcodeScanner: BarcodeScanner = BarcodeScanning.getClient(
+        BarcodeScannerOptions.Builder()
+            .setBarcodeFormats(Barcode.FORMAT_QR_CODE)
+            .build()
+    )
     private val voteEngine = CardCodeVoteEngine()
     private val isProcessing = AtomicBoolean(false)
     private val isLocked = AtomicBoolean(false)
@@ -79,6 +89,7 @@ class OcrAnalyzer(
     fun close() {
         isClosed.set(true)
         runCatching { recognizer.close() }
+        runCatching { barcodeScanner.close() }
     }
 
     @OptIn(ExperimentalGetImage::class)
@@ -97,32 +108,81 @@ class OcrAnalyzer(
             return
         }
 
-        val patch: CardImagePreprocessor.GrayscalePatch?
-        val widePatch: CardImagePreprocessor.GrayscalePatch?
-        try {
-            if (imageProxy.image == null) {
-                isProcessing.set(false)
-                imageProxy.close()
-                return
-            }
-            lastAnalyzeTimestampMs = now
-            patch = CardImagePreprocessor.extractUprightGrayRoi(imageProxy, maxTargetWidth = 800)
-            widePatch = if (isBurst) {
-                CardImagePreprocessor.extractUprightGrayRoi(
-                    imageProxy = imageProxy,
-                    roiLeftFrac = 0.02f,
-                    roiTopFrac = 0.08f,
-                    roiRightFrac = 0.98f,
-                    roiBottomFrac = 0.92f,
-                    maxTargetWidth = 800
-                )
-            } else {
-                null
-            }
-        } finally {
+        val mediaImage = imageProxy.image
+        if (mediaImage == null) {
+            isProcessing.set(false)
             imageProxy.close()
+            return
         }
 
+        lastAnalyzeTimestampMs = now
+        val rotation = imageProxy.imageInfo.rotationDegrees
+        val patch = CardImagePreprocessor.extractUprightGrayRoi(imageProxy, maxTargetWidth = 800)
+        val widePatch = if (isBurst) {
+            CardImagePreprocessor.extractUprightGrayRoi(
+                imageProxy = imageProxy,
+                roiLeftFrac = 0.02f,
+                roiTopFrac = 0.08f,
+                roiRightFrac = 0.98f,
+                roiBottomFrac = 0.92f,
+                maxTargetWidth = 800
+            )
+        } else {
+            null
+        }
+
+        val qrTaskStarted = try {
+            val qrInput = InputImage.fromMediaImage(mediaImage, rotation)
+            barcodeScanner.process(qrInput)
+                .addOnCompleteListener { task ->
+                    runCatching { imageProxy.close() }
+
+                    if (isClosed.get() || isLocked.get() || isPausedForGallery.get()) {
+                        isProcessing.set(false)
+                        return@addOnCompleteListener
+                    }
+
+                    val matchedQr = if (task.isSuccessful) {
+                        task.result.firstNotNullOfOrNull { barcode ->
+                            QrBeamCodec.parseBeamPayload(barcode.rawValue)
+                        }
+                    } else {
+                        null
+                    }
+
+                    if (matchedQr != null) {
+                        burstRequested.set(false)
+                        if (isLocked.compareAndSet(false, true)) {
+                            onStateChanged(
+                                OcrScanState.Locked(
+                                    code = matchedQr.code,
+                                    confidence = 1.0f,
+                                    sourceLabel = if (matchedQr.isBeamFormat) "شعاع QR ⚡" else "باركود QR"
+                                )
+                            )
+                        }
+                        isProcessing.set(false)
+                        return@addOnCompleteListener
+                    }
+
+                    continueToOcrPipeline(patch, widePatch, isBurst)
+                }
+            true
+        } catch (_: Throwable) {
+            runCatching { imageProxy.close() }
+            false
+        }
+
+        if (!qrTaskStarted) {
+            continueToOcrPipeline(patch, widePatch, isBurst)
+        }
+    }
+
+    private fun continueToOcrPipeline(
+        patch: CardImagePreprocessor.GrayscalePatch?,
+        widePatch: CardImagePreprocessor.GrayscalePatch?,
+        isBurst: Boolean
+    ) {
         if (patch == null) {
             isProcessing.set(false)
             return
@@ -330,9 +390,24 @@ class OcrAnalyzer(
                 ?: return@withContext OcrScanState.Error("تعذر قراءة الصورة المختارة")
 
             val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+            val qrScanner = BarcodeScanning.getClient(
+                BarcodeScannerOptions.Builder()
+                    .setBarcodeFormats(Barcode.FORMAT_QR_CODE)
+                    .build()
+            )
             val voteEngine = CardCodeVoteEngine()
 
             try {
+                // Fast offline QR check first (instant recovery for shared QR screenshots)
+                val qrPayload = awaitQrCodeRecognition(qrScanner, sourceBitmap)
+                if (qrPayload != null) {
+                    return@withContext OcrScanState.Locked(
+                        code = qrPayload.code,
+                        confidence = 1.0f,
+                        sourceLabel = if (qrPayload.isBeamFormat) "شعاع QR ⚡" else "باركود QR (المعرض)"
+                    )
+                }
+
                 val allObservations = mutableListOf<List<CandidateObservation>>()
 
                 // Stage 1: Fast 2-pass scan (center contrast + full raw) for instant recognition
@@ -423,7 +498,25 @@ class OcrAnalyzer(
             } finally {
                 runCatching { sourceBitmap.recycle() }
                 runCatching { recognizer.close() }
+                runCatching { qrScanner.close() }
             }
+        }
+
+        private suspend fun awaitQrCodeRecognition(
+            scanner: BarcodeScanner,
+            bitmap: Bitmap
+        ): com.example.utils.QrBeamPayload? = suspendCancellableCoroutine { cont ->
+            val input = InputImage.fromBitmap(bitmap, 0)
+            scanner.process(input)
+                .addOnSuccessListener { barcodes ->
+                    val payload = barcodes.firstNotNullOfOrNull { barcode ->
+                        QrBeamCodec.parseBeamPayload(barcode.rawValue)
+                    }
+                    if (cont.isActive) cont.resume(payload)
+                }
+                .addOnFailureListener {
+                    if (cont.isActive) cont.resume(null)
+                }
         }
 
         private suspend fun awaitTextRecognition(

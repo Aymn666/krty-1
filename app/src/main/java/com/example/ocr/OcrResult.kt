@@ -9,7 +9,7 @@ sealed interface OcrScanState {
         val requiredVotes: Int = 3,
         val isLowLight: Boolean = false,
         val isAnalyzingPhoto: Boolean = false,
-        val statusMessage: String = "وجّه الكاميرا نحو رقم الكرت"
+        val statusMessage: String = "وجّه الكاميرا نحو رقم الكرت أو QR"
     ) : OcrScanState
 
     data class Locked(
@@ -143,7 +143,7 @@ class CardCodeVoteEngine(
                 lowLightStreak >= 3 -> "الإضاءة ضعيفة — شغّل الفلاش أو أعد المسح مع إضاءة أفضل"
                 unclearTextStreak >= 7 -> "ثبّت الكاميرا واقترب من رقم الكرت داخل الإطار"
                 topExisting != null -> "جاري التحقق من الرمز..."
-                else -> "وجّه الكاميرا نحو رقم الكرت"
+                else -> "وجّه الكاميرا نحو رقم الكرت أو QR"
             }
             return OcrScanState.Scanning(
                 candidateCode = topExisting?.first,
