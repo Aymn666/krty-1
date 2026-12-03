@@ -1,0 +1,218 @@
+package com.example.service
+
+import android.content.Context
+import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
+import android.net.wifi.WifiInfo
+import android.os.Build
+import android.os.Handler
+import android.os.HandlerThread
+import androidx.core.content.ContextCompat
+import com.example.utils.PermissionHelper
+import java.util.concurrent.atomic.AtomicBoolean
+
+/**
+ * Lightweight, standalone monitor dedicated strictly to triggering the floating bubble
+ * instantaneously (< 1s) when a captive-portal Wi-Fi network or notification is detected.
+ *
+ * Completely isolated from [com.example.utils.WifiSignalOptimizer] and NEVER calls WifiManager.startScan().
+ * All ConnectivityManager callbacks run on a dedicated background HandlerThread.
+ */
+object PortalNetworkMonitor {
+
+    private const val FAST_PREFS_NAME = "karti_bubble_fast_prefs"
+    private const val KEY_BUBBLE_ENABLED = "floating_bubble_enabled"
+    private const val BURST_DEDUPE_MS = 900L
+    private const val USER_DISMISS_COOLDOWN_MS = 45_000L
+
+    private val isRegistered = AtomicBoolean(false)
+    private var monitorThread: HandlerThread? = null
+    private var monitorHandler: Handler? = null
+    private var registeredCallback: ConnectivityManager.NetworkCallback? = null
+
+    @Volatile
+    private var cachedBubbleEnabled: Boolean? = null
+
+    @Volatile
+    private var lastTriggerTimeMs: Long = 0L
+
+    @Volatile
+    private var lastPortalNetworkId: Long = -1L
+
+    @Volatile
+    private var userDismissedTimestampMs: Long = 0L
+
+    fun syncBubbleEnabled(context: Context, enabled: Boolean) {
+        cachedBubbleEnabled = enabled
+        runCatching {
+            context.applicationContext
+                .getSharedPreferences(FAST_PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean(KEY_BUBBLE_ENABLED, enabled)
+                .apply()
+        }
+    }
+
+    fun isBubbleEnabledFast(context: Context): Boolean {
+        cachedBubbleEnabled?.let { return it }
+        val stored = runCatching {
+            context.applicationContext
+                .getSharedPreferences(FAST_PREFS_NAME, Context.MODE_PRIVATE)
+                .getBoolean(KEY_BUBBLE_ENABLED, true)
+        }.getOrDefault(true)
+        cachedBubbleEnabled = stored
+        return stored
+    }
+
+    fun markUserDismissedCurrentSession() {
+        userDismissedTimestampMs = System.currentTimeMillis()
+    }
+
+    fun clearUserDismissalLock() {
+        userDismissedTimestampMs = 0L
+    }
+
+    fun ensureStarted(context: Context) {
+        if (isRegistered.get()) return
+        val appContext = context.applicationContext
+        val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            ?: return
+
+        synchronized(this) {
+            if (isRegistered.get()) return
+
+            val thread = HandlerThread("KartiPortalNetThread").apply { start() }
+            val handler = Handler(thread.looper)
+
+            val callback = object : ConnectivityManager.NetworkCallback() {
+                override fun onCapabilitiesChanged(
+                    network: Network,
+                    networkCapabilities: NetworkCapabilities
+                ) {
+                    handleWifiCapabilitiesOnBackground(appContext, network, networkCapabilities)
+                }
+
+                override fun onLost(network: Network) {
+                    if (lastPortalNetworkId == network.networkHandle) {
+                        lastPortalNetworkId = -1L
+                        userDismissedTimestampMs = 0L
+                    }
+                }
+            }
+
+            val request = NetworkRequest.Builder()
+                .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                .build()
+
+            val ok = runCatching {
+                cm.registerNetworkCallback(request, callback, handler)
+                true
+            }.getOrDefault(false)
+
+            if (ok) {
+                monitorThread = thread
+                monitorHandler = handler
+                registeredCallback = callback
+                isRegistered.set(true)
+            } else {
+                runCatching { thread.quitSafely() }
+            }
+        }
+    }
+
+    private fun handleWifiCapabilitiesOnBackground(
+        appContext: Context,
+        network: Network,
+        caps: NetworkCapabilities
+    ) {
+        if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) return
+
+        val isCaptivePortal = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL)
+        val isValidated = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+        if (!isCaptivePortal || isValidated) {
+            if (isValidated && lastPortalNetworkId == network.networkHandle) {
+                lastPortalNetworkId = -1L
+            }
+            return
+        }
+
+        if (CardDispatchCoordinator.silentLoginState.value is SilentLoginState.Success) {
+            return
+        }
+
+        val passiveSsid = extractPassiveSsid(caps)
+        if (passiveSsid.isNotBlank()) {
+            CardDispatchCoordinator.updateDetectedNetwork(appContext, passiveSsid)
+        }
+
+        val now = System.currentTimeMillis()
+        val netHandle = network.networkHandle
+        val isSameNetwork = (lastPortalNetworkId == netHandle)
+        if (isSameNetwork && (now - userDismissedTimestampMs) < USER_DISMISS_COOLDOWN_MS) {
+            return
+        }
+        lastPortalNetworkId = netHandle
+
+        triggerBubbleImmediately(
+            context = appContext,
+            networkName = passiveSsid,
+            bypassUserDismissCooldown = !isSameNetwork
+        )
+    }
+
+    fun triggerBubbleFromNotification(
+        context: Context,
+        networkName: String
+    ): Boolean {
+        return triggerBubbleImmediately(
+            context = context,
+            networkName = networkName,
+            bypassUserDismissCooldown = true
+        )
+    }
+
+    private fun triggerBubbleImmediately(
+        context: Context,
+        networkName: String,
+        bypassUserDismissCooldown: Boolean
+    ): Boolean {
+        val appContext = context.applicationContext
+        if (!isBubbleEnabledFast(appContext) || !PermissionHelper.isOverlayGranted(appContext)) {
+            return false
+        }
+
+        val now = System.currentTimeMillis()
+        if (!bypassUserDismissCooldown && (now - userDismissedTimestampMs) < USER_DISMISS_COOLDOWN_MS) {
+            return false
+        }
+        if ((now - lastTriggerTimeMs) < BURST_DEDUPE_MS && CardDispatchCoordinator.isBubbleRunning.value) {
+            return true
+        }
+        lastTriggerTimeMs = now
+
+        val intent = Intent(appContext, OverlayBubbleService::class.java).apply {
+            if (networkName.isNotBlank()) {
+                putExtra(OverlayBubbleService.EXTRA_NETWORK_NAME, networkName)
+            }
+        }
+        return runCatching {
+            ContextCompat.startForegroundService(appContext, intent)
+            true
+        }.getOrDefault(false)
+    }
+
+    private fun extractPassiveSsid(caps: NetworkCapabilities): String {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return ""
+        val wifiInfo = caps.transportInfo as? WifiInfo ?: return ""
+        val raw = wifiInfo.ssid?.trim().orEmpty()
+        if (raw.isBlank() || raw.equals("<unknown ssid>", ignoreCase = true)) return ""
+        return if (raw.length >= 2 && raw.startsWith("\"") && raw.endsWith("\"")) {
+            raw.substring(1, raw.length - 1).trim()
+        } else {
+            raw
+        }
+    }
+}

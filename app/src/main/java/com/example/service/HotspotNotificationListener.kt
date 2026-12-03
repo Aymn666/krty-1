@@ -17,12 +17,10 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.launch
 
 class HotspotNotificationListener : NotificationListenerService() {
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var lastAlertTimestampMs = 0L
 
     private val triggerKeywords = listOf(
@@ -48,8 +46,14 @@ class HotspotNotificationListener : NotificationListenerService() {
         "com.google.android.networkstack"
     )
 
+    override fun onCreate() {
+        super.onCreate()
+        PortalNetworkMonitor.ensureStarted(this)
+    }
+
     override fun onListenerConnected() {
         super.onListenerConnected()
+        PortalNetworkMonitor.ensureStarted(this)
         runCatching {
             activeNotifications?.forEach { sbn ->
                 inspectNotification(sbn)
@@ -87,27 +91,21 @@ class HotspotNotificationListener : NotificationListenerService() {
         if (!isCaptivePortalNotification) return
 
         val detectedNetwork = extractNetworkName(title, text, bigText)
-        if (detectedNetwork.isNotBlank()) {
-            CardDispatchCoordinator.updateDetectedNetwork(this, detectedNetwork)
+
+        // Trigger the floating bubble immediately (< 1s) without blocking on DataStore disk I/O
+        val bubbleEnabled = PortalNetworkMonitor.isBubbleEnabledFast(this)
+        val startedBubble = if (bubbleEnabled && PermissionHelper.isOverlayGranted(this)) {
+            PortalNetworkMonitor.triggerBubbleFromNotification(this, detectedNetwork)
+        } else {
+            false
         }
 
-        scope.launch {
-            val app = applicationContext as? KartiApplication
-            val bubbleEnabled = app?.settingsDataStore?.settingsFlow?.first()?.floatingBubbleEnabled ?: true
-            if (bubbleEnabled && PermissionHelper.isOverlayGranted(this@HotspotNotificationListener)) {
-                val intent = Intent(this@HotspotNotificationListener, OverlayBubbleService::class.java).apply {
-                    putExtra(OverlayBubbleService.EXTRA_NETWORK_NAME, detectedNetwork)
-                }
-                val started = runCatching {
-                    ContextCompat.startForegroundService(this@HotspotNotificationListener, intent)
-                    true
-                }.getOrDefault(false)
-                if (!started) {
-                    showFallbackPortalNotification(detectedNetwork)
-                }
-            } else {
-                showFallbackPortalNotification(detectedNetwork)
-            }
+        if (!startedBubble) {
+            showFallbackPortalNotification(detectedNetwork)
+        }
+
+        if (detectedNetwork.isNotBlank()) {
+            CardDispatchCoordinator.updateDetectedNetwork(this, detectedNetwork)
         }
     }
 

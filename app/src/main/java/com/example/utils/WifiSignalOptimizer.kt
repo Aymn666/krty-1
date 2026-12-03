@@ -72,6 +72,11 @@ sealed interface SignalOptimizerUiState {
         val message: String = "✅ تم التحويل لأقوى نقطة بث لنفس الشبكة دون انقطاع الكرت!"
     ) : SignalOptimizerUiState
 
+    data class SystemApprovalRequired(
+        val targetAp: AccessPointCandidate,
+        val message: String = "يرجى الموافقة على الاتصال بالنقطة الأقوى من حوار النظام"
+    ) : SignalOptimizerUiState
+
     data class PermissionRequired(val message: String) : SignalOptimizerUiState
 
     data class LocationOff(
@@ -445,8 +450,42 @@ object WifiSignalOptimizer {
             return@withContext SignalOptimizerUiState.SwitchedSuccess(targetAp = settled)
         }
 
-        // Android Q+ (API 29+):
-        // 1. Register WifiNetworkSuggestion (for open hotspot towers) so Android prefers target BSSID
+        // Android 10+ (API 29+):
+        // Step A: Disconnect temporarily then call ConnectivityManager.requestNetwork() with exact SSID + BSSID
+        // via WifiNetworkSpecifier, then release the restricted NetworkRequest after association succeeds
+        // so normal internet traffic resumes on the new tower.
+        @Suppress("DEPRECATION")
+        runCatching { wifiManager.disconnect() }
+        delay(240L)
+
+        if (cm != null && targetAp.isOpenNetwork && targetMac != null) {
+            val specifierResult = requestSpecificApViaNetworkSpecifier(
+                cm = cm,
+                ssid = targetAp.ssid,
+                bssidMac = targetMac
+            )
+            if (specifierResult is SpecifierOutcome.Available) {
+                // Release the restricted WifiNetworkSpecifier request so normal Wi-Fi internet traffic
+                // continues over the saved network associated with the new BSSID.
+                releaseSpecifierCallback(cm, specifierResult.callback)
+                runCatching { cm.bindProcessToNetwork(null) }
+                delay(350L)
+
+                val postReleaseInfo = resolveActiveWifiInfo(appContext, wifiManager)
+                if (postReleaseInfo == null) {
+                    @Suppress("DEPRECATION")
+                    runCatching { wifiManager.reconnect() }
+                }
+
+                val settled = awaitSettledConnection(appContext, wifiManager, targetAp)
+                WifiPortalHelper.bindToWifiNetwork(appContext)
+                CardDispatchCoordinator.updateDetectedNetwork(appContext, targetAp.ssid)
+                return@withContext SignalOptimizerUiState.SwitchedSuccess(targetAp = settled)
+            }
+        }
+
+        // Step B (Fallback): Use WifiNetworkSuggestion with exact SSID + BSSID so Android triggers
+        // the system approval notification/dialog for switching to the suggested stronger tower.
         if (targetAp.isOpenNetwork && targetMac != null) {
             lastOpenSuggestion?.let { prev ->
                 runCatching { wifiManager.removeNetworkSuggestions(listOf(prev)) }
@@ -461,56 +500,97 @@ object WifiSignalOptimizer {
             lastOpenSuggestion = suggestion
         }
 
-        // 2. If exact same SSID (different BSSID), first nudge wpa_supplicant cleanly via reassociate()
-        if (targetAp.ssid.equals(currentAp.ssid, ignoreCase = true)) {
-            @Suppress("DEPRECATION")
-            runCatching { wifiManager.reassociate() }
-            for (attempt in 0 until 6) {
-                delay(300L)
-                val info = resolveActiveWifiInfo(appContext, wifiManager)
-                if (normalizeBssid(info?.bssid) == targetAp.bssid) {
-                    val settledRssi = info?.rssi?.takeIf { it in -105..-10 } ?: targetAp.rssiDbm
-                    val pct = rssiToPercent(settledRssi)
-                    WifiPortalHelper.bindToWifiNetwork(appContext)
-                    CardDispatchCoordinator.updateDetectedNetwork(appContext, targetAp.ssid)
-                    return@withContext SignalOptimizerUiState.SwitchedSuccess(
-                        targetAp = targetAp.copy(
-                            rssiDbm = settledRssi,
-                            signalPercent = pct,
-                            bars = percentToBars(pct),
-                            qualityLabel = percentToQualityLabel(pct)
-                        )
-                    )
-                }
-            }
-        }
+        @Suppress("DEPRECATION")
+        runCatching { wifiManager.reconnect() }
 
-        // 3. Use WifiNetworkSpecifier with explicit target SSID + BSSID on Android 10+ for open hotspot APs
-        if (cm != null && targetAp.isOpenNetwork && targetMac != null) {
-            val specifierResult = requestSpecificApViaNetworkSpecifier(
-                cm = cm,
-                ssid = targetAp.ssid,
-                bssidMac = targetMac
-            )
-            if (specifierResult is SpecifierOutcome.Available) {
-                runCatching { cm.bindProcessToNetwork(specifierResult.network) }
-                val settled = awaitSettledConnection(appContext, wifiManager, targetAp)
+        for (attempt in 0 until 6) {
+            delay(320L)
+            val info = resolveActiveWifiInfo(appContext, wifiManager)
+            if (normalizeBssid(info?.bssid) == targetAp.bssid) {
+                val settledRssi = info?.rssi?.takeIf { it in -105..-10 } ?: targetAp.rssiDbm
+                val pct = rssiToPercent(settledRssi)
+                WifiPortalHelper.bindToWifiNetwork(appContext)
                 CardDispatchCoordinator.updateDetectedNetwork(appContext, targetAp.ssid)
-                return@withContext SignalOptimizerUiState.SwitchedSuccess(targetAp = settled)
-            } else if (specifierResult is SpecifierOutcome.Unavailable) {
-                return@withContext SignalOptimizerUiState.Error(
-                    "لم يتم تأكيد التحويل لنقطة البث (${targetAp.ssid}) في نافذة النظام."
+                return@withContext SignalOptimizerUiState.SwitchedSuccess(
+                    targetAp = targetAp.copy(
+                        rssiDbm = settledRssi,
+                        signalPercent = pct,
+                        bars = percentToBars(pct),
+                        qualityLabel = percentToQualityLabel(pct)
+                    )
                 )
             }
         }
 
-        // Fallback reassociate when protected or OS did not trigger specifier sheet
+        SignalOptimizerUiState.SystemApprovalRequired(
+            targetAp = targetAp,
+            message = "يرجى الموافقة على الاتصال بالنقطة الأقوى من حوار النظام"
+        )
+    }
+
+    /**
+     * Quick force-reconnection option: executes wifiManager.disconnect() + wifiManager.reconnect()
+     * so Android's Wi-Fi stack re-evaluates surrounding APs and attaches to the strongest tower.
+     */
+    @SuppressLint("MissingPermission")
+    suspend fun forceReconnectStrongest(context: Context): SignalOptimizerUiState = withContext(Dispatchers.IO) {
+        val appContext = context.applicationContext
+        val wifiManager = appContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+            ?: return@withContext SignalOptimizerUiState.Error("تعذر الوصول لخدمة الواي فاي.")
+
+        if (!wifiManager.isWifiEnabled) {
+            return@withContext SignalOptimizerUiState.Error("الواي فاي مغلق حالياً. يرجى تشغيل الواي فاي أولاً.")
+        }
+
+        val previousSsid = normalizeSsid(resolveActiveWifiInfo(appContext, wifiManager)?.ssid)
+
         @Suppress("DEPRECATION")
-        runCatching { wifiManager.reassociate() }
-        val settled = awaitSettledConnection(appContext, wifiManager, targetAp)
+        runCatching { wifiManager.disconnect() }
+        delay(350L)
+        @Suppress("DEPRECATION")
+        runCatching { wifiManager.reconnect() }
+
+        var settledInfo: WifiInfo? = null
+        for (attempt in 0 until 15) {
+            delay(300L)
+            val info = resolveActiveWifiInfo(appContext, wifiManager)
+            val ssid = normalizeSsid(info?.ssid)
+            val bssid = normalizeBssid(info?.bssid)
+            if (ssid.isNotBlank() && bssid.isNotBlank()) {
+                settledInfo = info
+                break
+            }
+        }
+
+        if (settledInfo == null) {
+            return@withContext SignalOptimizerUiState.Error(
+                "جاري إعادة الاتصال بالشبكة وتقييم الإشارة... اضغط إعادة المحاولة بعد لحظات."
+            )
+        }
+
+        val newSsid = normalizeSsid(settledInfo.ssid).ifBlank { previousSsid }
+        val newBssid = normalizeBssid(settledInfo.bssid)
+        val newRssi = settledInfo.rssi.takeIf { it in -105..-10 } ?: -70
+        val newFreq = settledInfo.frequency.takeIf { it > 0 } ?: 2412
+        val settledAp = AccessPointCandidate(
+            ssid = newSsid,
+            bssid = newBssid,
+            rssiDbm = newRssi,
+            signalPercent = rssiToPercent(newRssi),
+            frequencyMhz = newFreq,
+            bandLabel = resolveBandLabel(newFreq, newSsid),
+            isOpenNetwork = true
+        )
+
         WifiPortalHelper.bindToWifiNetwork(appContext)
-        CardDispatchCoordinator.updateDetectedNetwork(appContext, targetAp.ssid)
-        SignalOptimizerUiState.SwitchedSuccess(targetAp = settled)
+        if (newSsid.isNotBlank()) {
+            CardDispatchCoordinator.updateDetectedNetwork(appContext, newSsid)
+        }
+
+        SignalOptimizerUiState.SwitchedSuccess(
+            targetAp = settledAp,
+            message = "✅ تم إجبار الهاتف على إعادة الاتصال وتقييم أقوى إشارة (${settledAp.signalPercent}%)"
+        )
     }
 
     @SuppressLint("MissingPermission")
@@ -546,9 +626,22 @@ object WifiSignalOptimizer {
     }
 
     private sealed interface SpecifierOutcome {
-        data class Available(val network: Network) : SpecifierOutcome
+        data class Available(
+            val network: Network,
+            val callback: ConnectivityManager.NetworkCallback
+        ) : SpecifierOutcome
         data object Unavailable : SpecifierOutcome
         data object Timeout : SpecifierOutcome
+    }
+
+    private fun releaseSpecifierCallback(
+        cm: ConnectivityManager,
+        callback: ConnectivityManager.NetworkCallback
+    ) {
+        runCatching { cm.unregisterNetworkCallback(callback) }
+        if (activeSpecifierCallback === callback) {
+            activeSpecifierCallback = null
+        }
     }
 
     private suspend fun requestSpecificApViaNetworkSpecifier(
@@ -558,7 +651,6 @@ object WifiSignalOptimizer {
     ): SpecifierOutcome {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return SpecifierOutcome.Unavailable
 
-        // Unregister prior active specifier request cleanly before issuing a new one
         activeSpecifierCallback?.let { oldCb ->
             runCatching { cm.unregisterNetworkCallback(oldCb) }
             activeSpecifierCallback = null
@@ -575,12 +667,12 @@ object WifiSignalOptimizer {
             .setNetworkSpecifier(specifier)
             .build()
 
-        return withTimeoutOrNull(SPECIFIER_TIMEOUT_MS) {
+        val outcome = withTimeoutOrNull(SPECIFIER_TIMEOUT_MS) {
             suspendCancellableCoroutine { cont ->
                 val callback = object : ConnectivityManager.NetworkCallback() {
                     override fun onAvailable(network: Network) {
                         if (cont.isActive) {
-                            cont.resume(SpecifierOutcome.Available(network))
+                            cont.resume(SpecifierOutcome.Available(network, this))
                         }
                     }
 
@@ -612,7 +704,15 @@ object WifiSignalOptimizer {
                     }
                 }
             }
-        } ?: SpecifierOutcome.Timeout
+        }
+
+        if (outcome == null) {
+            activeSpecifierCallback?.let { stale ->
+                releaseSpecifierCallback(cm, stale)
+            }
+            return SpecifierOutcome.Timeout
+        }
+        return outcome
     }
 
     @SuppressLint("MissingPermission")

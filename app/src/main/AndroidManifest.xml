@@ -63,6 +63,13 @@
             android:theme="@style/Theme.MyApplication"
             android:windowSoftInputMode="adjustResize" />
 
+        <activity
+            android:name=".SignalOptimizerActivity"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:launchMode="singleTop"
+            android:theme="@style/Theme.Karti.Translucent" />
+
         <service
             android:name=".service.HotspotNotificationListener"
             android:exported="true"

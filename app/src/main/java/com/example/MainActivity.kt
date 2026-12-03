@@ -529,6 +529,9 @@ fun KartiAppRoot(
                 onSwitchToBestAp = { currentAp, bestAp ->
                     viewModel.switchToStrongerAp(currentAp, bestAp)
                 },
+                onForceReconnectStrongest = {
+                    viewModel.forceReconnectStrongest()
+                },
                 onRescan = triggerSignalOptimizer,
                 onRequestLocationPermission = {
                     pendingSignalOptimizerAfterLocationGrant = true
@@ -536,6 +539,9 @@ fun KartiAppRoot(
                 },
                 onOpenLocationSettings = {
                     PermissionHelper.openLocationSettings(context)
+                },
+                onOpenWifiSettings = {
+                    CardDispatchCoordinator.openWifiSettings(context)
                 },
                 onDismiss = { viewModel.dismissSignalOptimizer() }
             )

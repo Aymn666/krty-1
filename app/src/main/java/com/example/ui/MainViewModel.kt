@@ -12,6 +12,7 @@ import com.example.data.local.KartiSettings
 import com.example.service.AutoFillStatus
 import com.example.service.CardDispatchCoordinator
 import com.example.service.OverlayBubbleService
+import com.example.service.PortalNetworkMonitor
 import com.example.service.ScannerOverlayService
 import com.example.utils.AccessPointCandidate
 import com.example.utils.PermissionHelper
@@ -119,6 +120,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun setFloatingBubbleEnabled(enabled: Boolean) {
+        PortalNetworkMonitor.syncBubbleEnabled(app, enabled)
         viewModelScope.launch {
             settingsStore.setFloatingBubble(enabled)
             if (!enabled) {
@@ -134,6 +136,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             PermissionHelper.openOverlaySettings(app)
             return
         }
+        PortalNetworkMonitor.clearUserDismissalLock()
         val intent = Intent(app, OverlayBubbleService::class.java)
         runCatching {
             ContextCompat.startForegroundService(app, intent)
@@ -209,7 +212,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 is SignalOptimizerUiState.AlreadyOptimal -> {
                     Toast.makeText(
                         app,
-                        "أنت متصل حالياً بأفضل إشارة متاحة (${result.currentAp.signalPercent}%)",
+                        "لا يوجد برج أقوى متاح حالياً (${result.currentAp.signalPercent}%)",
                         Toast.LENGTH_LONG
                     ).show()
                 }
@@ -223,6 +226,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _signalOptimizerState.value = SignalOptimizerUiState.Switching(currentAp, bestAp)
         optimizerJob = viewModelScope.launch {
             val result = WifiSignalOptimizer.switchToStrongerAp(app, currentAp, bestAp)
+            _signalOptimizerState.value = result
+            when (result) {
+                is SignalOptimizerUiState.SwitchedSuccess -> {
+                    if (uiState.value.settings.vibrationEnabled) {
+                        PermissionHelper.triggerSuccessVibration(app)
+                    }
+                    Toast.makeText(app, result.message, Toast.LENGTH_LONG).show()
+                }
+                is SignalOptimizerUiState.SystemApprovalRequired -> {
+                    Toast.makeText(app, result.message, Toast.LENGTH_LONG).show()
+                }
+                else -> Unit
+            }
+        }
+    }
+
+    fun forceReconnectStrongest() {
+        optimizerJob?.cancel()
+        val net = uiState.value.detectedNetwork
+        _signalOptimizerState.value = SignalOptimizerUiState.Scanning(net)
+        optimizerJob = viewModelScope.launch {
+            val result = WifiSignalOptimizer.forceReconnectStrongest(app)
             _signalOptimizerState.value = result
             if (result is SignalOptimizerUiState.SwitchedSuccess) {
                 if (uiState.value.settings.vibrationEnabled) {

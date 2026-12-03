@@ -6,8 +6,17 @@ import android.app.NotificationManager
 import com.example.data.local.AppDatabase
 import com.example.data.local.CardHistoryRepository
 import com.example.data.local.SettingsDataStore
+import com.example.service.PortalNetworkMonitor
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
 
 class KartiApplication : Application() {
+
+    private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     val database: AppDatabase by lazy { AppDatabase.getInstance(this) }
     val cardHistoryRepository: CardHistoryRepository by lazy {
@@ -18,6 +27,15 @@ class KartiApplication : Application() {
     override fun onCreate() {
         super.onCreate()
         createNotificationChannels()
+        PortalNetworkMonitor.ensureStarted(this)
+        appScope.launch {
+            settingsDataStore.settingsFlow
+                .map { it.floatingBubbleEnabled }
+                .distinctUntilChanged()
+                .collect { enabled ->
+                    PortalNetworkMonitor.syncBubbleEnabled(this@KartiApplication, enabled)
+                }
+        }
     }
 
     private fun createNotificationChannels() {

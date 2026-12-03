@@ -83,9 +83,11 @@ import com.example.utils.WifiSignalOptimizer
 fun SignalOptimizerModal(
     state: SignalOptimizerUiState,
     onSwitchToBestAp: (currentAp: AccessPointCandidate, bestAp: AccessPointCandidate) -> Unit,
+    onForceReconnectStrongest: () -> Unit = {},
     onRescan: () -> Unit,
     onRequestLocationPermission: () -> Unit,
     onOpenLocationSettings: () -> Unit,
+    onOpenWifiSettings: () -> Unit = {},
     onDismiss: () -> Unit
 ) {
     if (state is SignalOptimizerUiState.Hidden) return
@@ -107,9 +109,11 @@ fun SignalOptimizerModal(
                 SignalOptimizerCardContent(
                     state = state,
                     onSwitchToBestAp = onSwitchToBestAp,
+                    onForceReconnectStrongest = onForceReconnectStrongest,
                     onRescan = onRescan,
                     onRequestLocationPermission = onRequestLocationPermission,
                     onOpenLocationSettings = onOpenLocationSettings,
+                    onOpenWifiSettings = onOpenWifiSettings,
                     onDismiss = onDismiss
                 )
             }
@@ -138,9 +142,11 @@ fun SignalOptimizerModal(
                 SignalOptimizerCardContent(
                     state = state,
                     onSwitchToBestAp = onSwitchToBestAp,
+                    onForceReconnectStrongest = onForceReconnectStrongest,
                     onRescan = onRescan,
                     onRequestLocationPermission = onRequestLocationPermission,
                     onOpenLocationSettings = onOpenLocationSettings,
+                    onOpenWifiSettings = onOpenWifiSettings,
                     onDismiss = onDismiss
                 )
             }
@@ -152,9 +158,11 @@ fun SignalOptimizerModal(
 private fun SignalOptimizerCardContent(
     state: SignalOptimizerUiState,
     onSwitchToBestAp: (AccessPointCandidate, AccessPointCandidate) -> Unit,
+    onForceReconnectStrongest: () -> Unit,
     onRescan: () -> Unit,
     onRequestLocationPermission: () -> Unit,
     onOpenLocationSettings: () -> Unit,
+    onOpenWifiSettings: () -> Unit,
     onDismiss: () -> Unit
 ) {
     val borderColor = when (state) {
@@ -162,6 +170,7 @@ private fun SignalOptimizerCardContent(
         is SignalOptimizerUiState.SwitchedSuccess -> EmeraldPrimary.copy(alpha = 0.75f)
         is SignalOptimizerUiState.AlreadyOptimal -> EmeraldPrimary.copy(alpha = 0.50f)
         is SignalOptimizerUiState.Error -> CoralError.copy(alpha = 0.55f)
+        is SignalOptimizerUiState.SystemApprovalRequired,
         is SignalOptimizerUiState.PermissionRequired,
         is SignalOptimizerUiState.LocationOff -> AmberWarning.copy(alpha = 0.55f)
         else -> CyanSecondary.copy(alpha = 0.55f)
@@ -365,6 +374,22 @@ private fun SignalOptimizerCardContent(
                         )
                     }
 
+                    FilledTonalButton(
+                        onClick = onForceReconnectStrongest,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .testTag("optimizer_force_reconnect_button"),
+                        shape = RoundedCornerShape(14.dp)
+                    ) {
+                        Text(
+                            text = "إجبار الهاتف على اختيار أقوى إشارة ⚡",
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -417,6 +442,74 @@ private fun SignalOptimizerCardContent(
                             style = MaterialTheme.typography.labelMedium,
                             color = CyanSecondary
                         )
+                        Text(
+                            text = "يرجى الموافقة إذا ظهر حوار النظام للاتصال بالنقطة الأقوى",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            textAlign = TextAlign.Center
+                        )
+                    }
+                }
+
+                is SignalOptimizerUiState.SystemApprovalRequired -> {
+                    NoticePanel(
+                        icon = Icons.Default.WarningAmber,
+                        accentColor = AmberWarning,
+                        message = state.message
+                    )
+
+                    ApSignalComparisonCard(
+                        sectionLabel = "نقطة البث المقترحة",
+                        ap = state.targetAp,
+                        accentColor = CyanSecondary,
+                        statusBadge = "بانتظار الموافقة",
+                        isStrongerRecommended = true
+                    )
+
+                    FilledTonalButton(
+                        onClick = onForceReconnectStrongest,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .testTag("optimizer_force_reconnect_button"),
+                        shape = RoundedCornerShape(14.dp)
+                    ) {
+                        Text(
+                            text = "إجبار الهاتف على اختيار أقوى إشارة ⚡",
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Button(
+                            onClick = onRescan,
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("optimizer_rescan_button"),
+                            shape = RoundedCornerShape(14.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = EmeraldPrimary,
+                                contentColor = MidnightBg
+                            )
+                        ) {
+                            Text("فحص النتيجة", fontWeight = FontWeight.Bold)
+                        }
+                        OutlinedButton(
+                            onClick = onOpenWifiSettings,
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("optimizer_open_wifi_settings_button"),
+                            shape = RoundedCornerShape(14.dp)
+                        ) {
+                            Text("إعدادات الواي فاي")
+                        }
                     }
                 }
 
@@ -457,19 +550,36 @@ private fun SignalOptimizerCardContent(
                         isStrongerRecommended = true
                     )
 
-                    Button(
-                        onClick = onDismiss,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(48.dp)
-                            .testTag("optimizer_done_button"),
-                        shape = RoundedCornerShape(14.dp),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = EmeraldPrimary,
-                            contentColor = MidnightBg
-                        )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        Text("تم", fontWeight = FontWeight.Bold)
+                        OutlinedButton(
+                            onClick = onRescan,
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("optimizer_rescan_button"),
+                            shape = RoundedCornerShape(14.dp)
+                        ) {
+                            Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("فحص مجدداً")
+                        }
+                        Button(
+                            onClick = onDismiss,
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("optimizer_done_button"),
+                            shape = RoundedCornerShape(14.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = EmeraldPrimary,
+                                contentColor = MidnightBg
+                            )
+                        ) {
+                            Text("تم", fontWeight = FontWeight.Bold)
+                        }
                     }
                 }
 
@@ -493,12 +603,19 @@ private fun SignalOptimizerCardContent(
                                 tint = EmeraldPrimary,
                                 modifier = Modifier.size(26.dp)
                             )
-                            Text(
-                                text = "أنت متصل حالياً بأفضل إشارة متاحة (${state.currentAp.signalPercent}%)",
-                                style = MaterialTheme.typography.bodyMedium,
-                                fontWeight = FontWeight.Bold,
-                                color = Color.White
-                            )
+                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(
+                                    text = "أنت متصل حالياً بأفضل إشارة متاحة (${state.currentAp.signalPercent}%)",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    color = Color.White
+                                )
+                                Text(
+                                    text = "لا يوجد برج أقوى متاح حالياً",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = CyanSecondary
+                                )
+                            }
                         }
                     }
 
@@ -521,17 +638,55 @@ private fun SignalOptimizerCardContent(
                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             state.otherAps.forEachIndexed { index, ap ->
                                 val deltaDbm = ap.rssiDbm - state.currentAp.rssiDbm
+                                val canTapStronger = deltaDbm > 0
                                 ApSignalComparisonCard(
                                     sectionLabel = "برج بديل #${index + 1}",
                                     ap = ap,
-                                    accentColor = if (deltaDbm > 0) EmeraldPrimary else CyanSecondary,
+                                    accentColor = if (canTapStronger) EmeraldPrimary else CyanSecondary,
                                     statusBadge = if (deltaDbm > 0) "+${deltaDbm} dBm" else "${deltaDbm} dBm",
                                     isStrongerRecommended = false,
-                                    onClick = { onSwitchToBestAp(state.currentAp, ap) },
+                                    onClick = if (canTapStronger) {
+                                        { onSwitchToBestAp(state.currentAp, ap) }
+                                    } else {
+                                        null
+                                    },
                                     modifier = Modifier.testTag("optimizer_other_ap_$index")
                                 )
                             }
                         }
+                    }
+
+                    Button(
+                        onClick = {},
+                        enabled = false,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .testTag("optimizer_no_stronger_disabled_button"),
+                        shape = RoundedCornerShape(14.dp)
+                    ) {
+                        Text(
+                            text = "لا يوجد برج أقوى متاح حالياً",
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+
+                    FilledTonalButton(
+                        onClick = onForceReconnectStrongest,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .testTag("optimizer_force_reconnect_button"),
+                        shape = RoundedCornerShape(14.dp)
+                    ) {
+                        Text(
+                            text = "إجبار الهاتف على اختيار أقوى إشارة ⚡",
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
                     }
 
                     Row(

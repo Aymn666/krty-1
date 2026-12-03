@@ -16,7 +16,6 @@ import android.view.ViewConfiguration
 import android.view.WindowManager
 import android.widget.FrameLayout
 import android.widget.ImageView
-import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -82,21 +81,16 @@ import androidx.savedstate.setViewTreeSavedStateRegistryOwner
 import com.example.KartiApplication
 import com.example.MainActivity
 import com.example.R
-import com.example.ui.components.SignalOptimizerModal
+import com.example.SignalOptimizerActivity
 import com.example.ui.theme.CyanSecondary
 import com.example.ui.theme.DeepNavySurface
 import com.example.ui.theme.EmeraldPrimary
 import com.example.ui.theme.KartiTheme
 import com.example.ui.theme.MidnightBg
-import com.example.utils.AccessPointCandidate
 import com.example.utils.PermissionHelper
-import com.example.utils.SignalOptimizerUiState
-import com.example.utils.WifiSignalOptimizer
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlin.math.abs
 
@@ -116,12 +110,9 @@ class OverlayBubbleService :
     private var windowManager: WindowManager? = null
     private var bubbleRoot: FrameLayout? = null
     private var quickMenuOverlayView: ComposeView? = null
-    private var optimizerOverlayView: ComposeView? = null
     private var layoutParams: WindowManager.LayoutParams? = null
-    private var optimizerJob: Job? = null
 
     private val isQuickMenuVisible = MutableStateFlow(false)
-    private val optimizerState = MutableStateFlow<SignalOptimizerUiState>(SignalOptimizerUiState.Hidden)
 
     override fun onCreate() {
         savedStateRegistryController.performRestore(null)
@@ -157,10 +148,9 @@ class OverlayBubbleService :
             combine(
                 CardDispatchCoordinator.isPortalBrowserOpen,
                 CardDispatchCoordinator.isScannerOverlayRunning,
-                isQuickMenuVisible,
-                optimizerState
-            ) { isPortalOpen, isScannerOpen, quickMenuOpen, optState ->
-                isPortalOpen || isScannerOpen || quickMenuOpen || optState !is SignalOptimizerUiState.Hidden
+                isQuickMenuVisible
+            ) { isPortalOpen, isScannerOpen, quickMenuOpen ->
+                isPortalOpen || isScannerOpen || quickMenuOpen
             }.collectLatest { shouldHide ->
                 bubbleRoot?.visibility = if (shouldHide) View.GONE else View.VISIBLE
             }
@@ -419,140 +409,19 @@ class OverlayBubbleService :
 
     private fun startSignalOptimizationFromBubble() {
         dismissQuickMenuOverlay()
-
-        if (!PermissionHelper.isLocationGranted(this)) {
-            // Runtime permission dialogs must be requested from an Activity
-            val intent = Intent(this, MainActivity::class.java).apply {
-                addFlags(
-                    Intent.FLAG_ACTIVITY_NEW_TASK or
-                        Intent.FLAG_ACTIVITY_CLEAR_TOP or
-                        Intent.FLAG_ACTIVITY_SINGLE_TOP
-                )
-                putExtra(MainActivity.EXTRA_RUN_SIGNAL_OPTIMIZER, true)
-            }
-            runCatching { startActivity(intent) }
-            return
-        }
-
-        ensureOptimizerOverlayAttached()
-        runSignalScan()
-    }
-
-    private fun ensureOptimizerOverlayAttached() {
-        if (optimizerOverlayView != null) return
-        val wm = windowManager ?: return
-
-        val view = ComposeView(this).apply {
-            setViewTreeLifecycleOwner(this@OverlayBubbleService)
-            setViewTreeViewModelStoreOwner(this@OverlayBubbleService)
-            setViewTreeSavedStateRegistryOwner(this@OverlayBubbleService)
-            setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnDetachedFromWindow)
-            setContent {
-                KartiTheme {
-                    val state by optimizerState.collectAsStateWithLifecycle()
-                    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
-                        SignalOptimizerModal(
-                            state = state,
-                            onSwitchToBestAp = { cur, best ->
-                                switchToStrongerApFromBubble(cur, best)
-                            },
-                            onRescan = { runSignalScan() },
-                            onRequestLocationPermission = {
-                                dismissOptimizerOverlay()
-                                startSignalOptimizationFromBubble()
-                            },
-                            onOpenLocationSettings = {
-                                dismissOptimizerOverlay()
-                                PermissionHelper.openLocationSettings(this@OverlayBubbleService)
-                            },
-                            onDismiss = { dismissOptimizerOverlay() }
-                        )
-                    }
-                }
-            }
-        }
-
-        val overlayParams = WindowManager.LayoutParams(
-            WindowManager.LayoutParams.MATCH_PARENT,
-            WindowManager.LayoutParams.MATCH_PARENT,
-            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
-            PixelFormat.TRANSLUCENT
-        ).apply {
-            gravity = Gravity.CENTER
-        }
-
-        optimizerOverlayView = view
-        runCatching { wm.addView(view, overlayParams) }
-    }
-
-    private fun runSignalScan() {
-        optimizerJob?.cancel()
-        val net = CardDispatchCoordinator.detectedNetworkName.value
-        optimizerState.value = SignalOptimizerUiState.Scanning(net)
-        optimizerJob = lifecycleScope.launch {
-            val result = WifiSignalOptimizer.scanAndEvaluate(this@OverlayBubbleService)
-            optimizerState.value = result
-            when (result) {
-                is SignalOptimizerUiState.LocationOff -> {
-                    Toast.makeText(
-                        this@OverlayBubbleService,
-                        result.message,
-                        Toast.LENGTH_LONG
-                    ).show()
-                }
-                is SignalOptimizerUiState.AlreadyOptimal -> {
-                    Toast.makeText(
-                        this@OverlayBubbleService,
-                        "أنت متصل حالياً بأفضل إشارة متاحة (${result.currentAp.signalPercent}%)",
-                        Toast.LENGTH_LONG
-                    ).show()
-                }
-                else -> Unit
-            }
-        }
-    }
-
-    private fun switchToStrongerApFromBubble(
-        currentAp: AccessPointCandidate,
-        bestAp: AccessPointCandidate
-    ) {
-        optimizerJob?.cancel()
-        optimizerState.value = SignalOptimizerUiState.Switching(currentAp, bestAp)
-        optimizerJob = lifecycleScope.launch {
-            val result = WifiSignalOptimizer.switchToStrongerAp(
-                context = this@OverlayBubbleService,
-                currentAp = currentAp,
-                targetAp = bestAp
+        val intent = Intent(this, SignalOptimizerActivity::class.java).apply {
+            addFlags(
+                Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                    Intent.FLAG_ACTIVITY_SINGLE_TOP
             )
-            optimizerState.value = result
-            if (result is SignalOptimizerUiState.SwitchedSuccess) {
-                val app = applicationContext as? KartiApplication
-                val vibrate = app?.settingsDataStore?.settingsFlow?.first()?.vibrationEnabled ?: true
-                if (vibrate) {
-                    PermissionHelper.triggerSuccessVibration(this@OverlayBubbleService)
-                }
-                Toast.makeText(
-                    this@OverlayBubbleService,
-                    result.message,
-                    Toast.LENGTH_LONG
-                ).show()
-            }
         }
-    }
-
-    private fun dismissOptimizerOverlay() {
-        optimizerJob?.cancel()
-        optimizerState.value = SignalOptimizerUiState.Hidden
-        optimizerOverlayView?.let { view ->
-            runCatching { windowManager?.removeViewImmediate(view) }
-        }
-        optimizerOverlayView = null
+        runCatching { startActivity(intent) }
     }
 
     private fun stopBubbleImmediately() {
+        PortalNetworkMonitor.markUserDismissedCurrentSession()
         dismissQuickMenuOverlay()
-        dismissOptimizerOverlay()
         bubbleRoot?.let { view ->
             view.visibility = View.GONE
             runCatching { windowManager?.removeViewImmediate(view) }
@@ -562,9 +431,7 @@ class OverlayBubbleService :
     }
 
     override fun onDestroy() {
-        optimizerJob?.cancel()
         dismissQuickMenuOverlay()
-        dismissOptimizerOverlay()
         CardDispatchCoordinator.setBubbleRunning(false)
         bubbleRoot?.let { view ->
             runCatching { windowManager?.removeViewImmediate(view) }

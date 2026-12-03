@@ -132,4 +132,16 @@ class WifiSignalOptimizerTest {
         assertEquals(2, optimal.otherAps.size)
         assertEquals("#_FADHAA.NET_91 5G", optimal.otherAps.first().ssid)
     }
+
+    @Test
+    fun systemApprovalRequiredContainsExactArabicGuidance() {
+        val ap = AccessPointCandidate(
+            ssid = "FADHA.NET_40 5G",
+            bssid = "11:22:33:44:55:02",
+            rssiDbm = -55,
+            frequencyMhz = 5180
+        )
+        val approvalState = SignalOptimizerUiState.SystemApprovalRequired(targetAp = ap)
+        assertEquals("يرجى الموافقة على الاتصال بالنقطة الأقوى من حوار النظام", approvalState.message)
+    }
 }
