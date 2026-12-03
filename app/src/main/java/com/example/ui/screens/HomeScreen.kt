@@ -35,6 +35,7 @@ import androidx.compose.material.icons.filled.QrCode2
 import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.WarningAmber
 import androidx.compose.material.icons.filled.Wifi
+import androidx.compose.material.icons.filled.WifiTethering
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -73,6 +74,7 @@ import com.example.data.local.KartiSettings
 import com.example.service.AutoFillStatus
 import com.example.ui.MainUiState
 import com.example.ui.components.CardBeamQrModal
+import com.example.ui.components.SuperSharingModal
 import com.example.ui.theme.AmberWarning
 import com.example.ui.theme.CyanSecondary
 import com.example.ui.theme.DeepNavySurface
@@ -108,6 +110,13 @@ fun HomeScreen(
     var showOverlayGuide by remember { mutableStateOf(false) }
     var showOverlayBlockedDialog by remember { mutableStateOf(false) }
     var beamShareTarget by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var showSuperSharingModal by remember { mutableStateOf(false) }
+
+    if (showSuperSharingModal) {
+        SuperSharingModal(
+            onDismiss = { showSuperSharingModal = false }
+        )
+    }
 
     beamShareTarget?.let { (shareCode, shareNet) ->
         CardBeamQrModal(
@@ -268,6 +277,28 @@ fun HomeScreen(
                         )
                         Spacer(modifier = Modifier.width(8.dp))
                         Text("تحسين الاتصال 📶", fontWeight = FontWeight.Bold)
+                    }
+
+                    Button(
+                        onClick = { showSuperSharingModal = true },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(50.dp)
+                            .testTag("open_super_bridge_button"),
+                        shape = RoundedCornerShape(14.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = CyanSecondary.copy(alpha = 0.16f),
+                            contentColor = CyanSecondary
+                        )
+                    ) {
+                        Icon(
+                            Icons.Default.WifiTethering,
+                            contentDescription = null,
+                            tint = CyanSecondary,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("جسر مشاركة الإنترنت الخارق 🚀", fontWeight = FontWeight.Bold)
                     }
                 }
             }

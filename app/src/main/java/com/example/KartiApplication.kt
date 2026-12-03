@@ -68,14 +68,25 @@ class KartiApplication : Application() {
             setShowBadge(true)
         }
 
+        val bridgeChannel = NotificationChannel(
+            CHANNEL_BRIDGE,
+            "جسر مشاركة الإنترنت الخارق",
+            NotificationManager.IMPORTANCE_LOW
+        ).apply {
+            description = "إبقاء خادم المشاركة وجسر التطبيقات يعملان في الخلفية بدون انقطاع"
+            setShowBadge(false)
+        }
+
         manager.createNotificationChannel(bubbleChannel)
         manager.createNotificationChannel(scannerChannel)
         manager.createNotificationChannel(portalAlertChannel)
+        manager.createNotificationChannel(bridgeChannel)
     }
 
     companion object {
         const val CHANNEL_BUBBLE = "karti_bubble_channel"
         const val CHANNEL_SCANNER = "karti_scanner_channel"
         const val CHANNEL_PORTAL_ALERT = "karti_portal_alert_channel"
+        const val CHANNEL_BRIDGE = "karti_super_bridge_channel"
     }
 }
