@@ -13,10 +13,12 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Row
@@ -27,9 +29,11 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.graphics.Color
 import com.example.service.CardDispatchCoordinator
 import com.example.service.ScannerLaunchMode
 import com.example.service.SilentLoginState
+import com.example.ui.components.KartiGradientBackground
 import com.example.ui.components.SilentLoginStatusPill
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.History
@@ -80,8 +84,11 @@ import com.example.ui.screens.InAppScannerScreen
 import com.example.ui.screens.SettingsScreen
 import com.example.ui.theme.DeepNavySurface
 import com.example.ui.theme.EmeraldPrimary
+import com.example.ui.theme.GlassBorder
 import com.example.ui.theme.KartiTheme
 import com.example.ui.theme.MidnightBg
+import com.example.ui.theme.TextPrimary
+import com.example.ui.theme.TextSecondary
 import com.example.utils.PermissionHelper
 import com.example.utils.SignalOptimizerUiState
 
@@ -236,6 +243,53 @@ fun KartiAppRoot(
         }
     }
 
+    val promptNextSpecialPermission: () -> Unit = {
+        val perms = PermissionHelper.checkAllPermissions(context)
+        when {
+            perms.overlaySupported && !perms.overlayGranted -> {
+                viewModel.markOverlaySettingsAttempted()
+                Toast.makeText(context, "فعّل خيار الظهور فوق التطبيقات", Toast.LENGTH_SHORT).show()
+                PermissionHelper.openOverlaySettings(context)
+            }
+            !perms.accessibilityGranted -> {
+                Toast.makeText(context, "فعّل خدمة كرتي في إمكانية الوصول", Toast.LENGTH_SHORT).show()
+                PermissionHelper.openAccessibilitySettings(context)
+            }
+            !perms.notificationListenerGranted -> {
+                Toast.makeText(context, "فعّل راصد إشعارات الشبكة لكرتي", Toast.LENGTH_SHORT).show()
+                PermissionHelper.openNotificationListenerSettings(context)
+            }
+            else -> {
+                Toast.makeText(context, "جميع الصلاحيات مفعلة بالفعل ✅", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    val batchPermissionsLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) {
+        viewModel.refreshPermissions()
+        promptNextSpecialPermission()
+    }
+
+    val triggerGrantAllPermissions: () -> Unit = {
+        val missingRuntime = buildList {
+            if (!PermissionHelper.isCameraGranted(context)) {
+                add(Manifest.permission.CAMERA)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                !PermissionHelper.isNotificationGranted(context)
+            ) {
+                add(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+        if (missingRuntime.isNotEmpty()) {
+            batchPermissionsLauncher.launch(missingRuntime.toTypedArray())
+        } else {
+            promptNextSpecialPermission()
+        }
+    }
+
     val triggerSignalOptimizer: () -> Unit = {
         if (PermissionHelper.isLocationGranted(context)) {
             viewModel.startSignalOptimization()
@@ -271,75 +325,81 @@ fun KartiAppRoot(
     )
 
     val showChrome = currentRoute != ROUTE_SCANNER
+    val showTopAppBar = showChrome && currentRoute != ROUTE_HOME
 
-    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
-        val useRail = maxWidth >= 600.dp
+    val navigateToTab: (String) -> Unit = { route ->
+        navController.navigate(route) {
+            popUpTo(navController.graph.findStartDestination().id) {
+                saveState = true
+            }
+            launchSingleTop = true
+            restoreState = true
+        }
+    }
 
-        Scaffold(
-            modifier = Modifier.fillMaxSize(),
-            containerColor = MidnightBg,
-            contentWindowInsets = WindowInsets(0, 0, 0, 0),
-            topBar = {
-                if (showChrome) {
-                    CenterAlignedTopAppBar(
-                        title = {
-                            Text(
-                                text = when (currentRoute) {
-                                    ROUTE_HISTORY -> "سجل الكروت الممسوحة"
-                                    ROUTE_SETTINGS -> "الإعدادات"
-                                    else -> "كرتي"
-                                },
-                                style = MaterialTheme.typography.titleLarge
-                            )
-                        },
-                        colors = TopAppBarDefaults.centerAlignedTopAppBarColors(
-                            containerColor = MidnightBg,
-                            titleContentColor = MaterialTheme.colorScheme.onBackground
-                        ),
-                        modifier = Modifier.windowInsetsPadding(WindowInsets.statusBars)
-                    )
-                }
-            },
-            bottomBar = {
-                if (showChrome && !useRail) {
-                    NavigationBar(
-                        containerColor = DeepNavySurface,
-                        windowInsets = WindowInsets.navigationBars
-                    ) {
-                        tabs.forEach { tab ->
-                            val selected = currentRoute == tab.route
-                            NavigationBarItem(
-                                selected = selected,
-                                onClick = {
-                                    navController.navigate(tab.route) {
-                                        popUpTo(navController.graph.findStartDestination().id) {
-                                            saveState = true
-                                        }
-                                        launchSingleTop = true
-                                        restoreState = true
-                                    }
-                                },
-                                icon = {
-                                    Icon(
-                                        imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
-                                        contentDescription = tab.label
-                                    )
-                                },
-                                label = { Text(tab.label) },
-                                modifier = Modifier.testTag(tab.testTag),
-                                colors = NavigationBarItemDefaults.colors(
-                                    selectedIconColor = MidnightBg,
-                                    selectedTextColor = EmeraldPrimary,
-                                    indicatorColor = EmeraldPrimary,
-                                    unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant
+    KartiGradientBackground {
+        BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+            val useRail = maxWidth >= 600.dp
+
+            Scaffold(
+                modifier = Modifier.fillMaxSize(),
+                containerColor = Color.Transparent,
+                contentWindowInsets = WindowInsets(0, 0, 0, 0),
+                topBar = {
+                    if (showTopAppBar) {
+                        CenterAlignedTopAppBar(
+                            title = {
+                                Text(
+                                    text = when (currentRoute) {
+                                        ROUTE_HISTORY -> "سجل الكروت الممسوحة"
+                                        ROUTE_SETTINGS -> "الإعدادات"
+                                        else -> "كرتي"
+                                    },
+                                    style = MaterialTheme.typography.titleLarge,
+                                    color = TextPrimary
                                 )
-                            )
+                            },
+                            colors = TopAppBarDefaults.centerAlignedTopAppBarColors(
+                                containerColor = MidnightBg.copy(alpha = 0.85f),
+                                titleContentColor = TextPrimary
+                            ),
+                            modifier = Modifier.windowInsetsPadding(WindowInsets.statusBars)
+                        )
+                    }
+                },
+                bottomBar = {
+                    if (showChrome && !useRail) {
+                        NavigationBar(
+                            containerColor = DeepNavySurface.copy(alpha = 0.94f),
+                            windowInsets = WindowInsets.navigationBars,
+                            modifier = Modifier.border(0.5.dp, GlassBorder)
+                        ) {
+                            tabs.forEach { tab ->
+                                val selected = currentRoute == tab.route
+                                NavigationBarItem(
+                                    selected = selected,
+                                    onClick = { navigateToTab(tab.route) },
+                                    icon = {
+                                        Icon(
+                                            imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
+                                            contentDescription = tab.label
+                                        )
+                                    },
+                                    label = { Text(tab.label) },
+                                    modifier = Modifier.testTag(tab.testTag),
+                                    colors = NavigationBarItemDefaults.colors(
+                                        selectedIconColor = MidnightBg,
+                                        selectedTextColor = EmeraldPrimary,
+                                        indicatorColor = EmeraldPrimary,
+                                        unselectedIconColor = TextSecondary,
+                                        unselectedTextColor = TextSecondary
+                                    )
+                                )
+                            }
                         }
                     }
                 }
-            }
-        ) { innerPadding ->
+            ) { innerPadding ->
             Row(
                 modifier = Modifier
                     .fillMaxSize()
@@ -386,6 +446,8 @@ fun KartiAppRoot(
                 NavHost(
                     navController = navController,
                     startDestination = ROUTE_HOME,
+                    enterTransition = { fadeIn(tween(300)) },
+                    exitTransition = { fadeOut(tween(300)) },
                     modifier = Modifier.weight(1f)
                 ) {
                     composable(ROUTE_HOME) {
@@ -399,6 +461,7 @@ fun KartiAppRoot(
                                     notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
                                 }
                             },
+                            onRequestAllPermissions = triggerGrantAllPermissions,
                             onOpenOverlaySettings = {
                                 viewModel.markOverlaySettingsAttempted()
                                 PermissionHelper.openOverlaySettings(context)
@@ -440,7 +503,9 @@ fun KartiAppRoot(
                             },
                             onCopyCode = { code -> viewModel.copyCardCode(code) },
                             onOpenCaptivePortal = { viewModel.openCaptivePortal() },
-                            onOptimizeSignal = triggerSignalOptimizer
+                            onOptimizeSignal = triggerSignalOptimizer,
+                            onNavigateToHistory = { navigateToTab(ROUTE_HISTORY) },
+                            onNavigateToSettings = { navigateToTab(ROUTE_SETTINGS) }
                         )
                     }
 
@@ -545,6 +610,7 @@ fun KartiAppRoot(
                 },
                 onDismiss = { viewModel.dismissSignalOptimizer() }
             )
+        }
         }
     }
 }

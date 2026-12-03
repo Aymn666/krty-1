@@ -47,6 +47,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.foundation.border
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
@@ -61,6 +62,8 @@ import com.example.ui.components.CardBeamQrModal
 import com.example.ui.theme.CyanSecondary
 import com.example.ui.theme.DeepNavySurface
 import com.example.ui.theme.EmeraldPrimary
+import com.example.ui.theme.GlassBorder
+import com.example.ui.theme.GlassCardBg
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.theme.MidnightBg
 import com.example.utils.QrBeamCodec
@@ -217,8 +220,9 @@ private fun HistoryCardItem(
     Card(
         modifier = Modifier
             .fillMaxWidth()
+            .border(1.dp, GlassBorder, RoundedCornerShape(16.dp))
             .testTag("history_card_${card.id}"),
-        colors = CardDefaults.cardColors(containerColor = DeepNavySurface),
+        colors = CardDefaults.cardColors(containerColor = GlassCardBg),
         shape = RoundedCornerShape(16.dp)
     ) {
         Column(

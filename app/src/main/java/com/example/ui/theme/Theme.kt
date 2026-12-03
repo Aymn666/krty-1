@@ -24,7 +24,7 @@ private val KartiDarkColorScheme = darkColorScheme(
     tertiaryContainer = AmberDarkContainer,
     onTertiaryContainer = AmberWarning,
     error = CoralError,
-    onError = MidnightBg,
+    onError = TextPrimary,
     errorContainer = CoralDarkContainer,
     onErrorContainer = CoralError,
     background = MidnightBg,
@@ -34,18 +34,14 @@ private val KartiDarkColorScheme = darkColorScheme(
     surfaceVariant = ElevatedNavyCard,
     onSurfaceVariant = TextSecondary,
     outline = SubtleBorderNavy,
-    outlineVariant = ColorTokens.OutlineSubtle
+    outlineVariant = GlassBorder
 )
 
-private object ColorTokens {
-    val OutlineSubtle = SubtleBorderNavy.copy(alpha = 0.55f)
-}
-
 val KartiShapes = Shapes(
-    small = RoundedCornerShape(10.dp),
+    small = RoundedCornerShape(12.dp),
     medium = RoundedCornerShape(16.dp),
-    large = RoundedCornerShape(22.dp),
-    extraLarge = RoundedCornerShape(28.dp)
+    large = RoundedCornerShape(20.dp),
+    extraLarge = RoundedCornerShape(26.dp)
 )
 
 @Composable

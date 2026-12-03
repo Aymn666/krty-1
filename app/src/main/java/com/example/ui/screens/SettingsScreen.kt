@@ -86,6 +86,8 @@ import com.example.ui.theme.CyanSecondary
 import com.example.ui.theme.DeepNavySurface
 import com.example.ui.theme.ElevatedNavyCard
 import com.example.ui.theme.EmeraldPrimary
+import com.example.ui.theme.GlassBorder
+import com.example.ui.theme.GlassCardBg
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.theme.MidnightBg
 import com.example.ui.theme.ReemKufiFontFamily
@@ -133,9 +135,11 @@ fun SettingsScreen(
 
             item {
                 Card(
-                    modifier = Modifier.fillMaxWidth(),
-                    colors = CardDefaults.cardColors(containerColor = DeepNavySurface),
-                    shape = RoundedCornerShape(18.dp)
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .border(1.dp, GlassBorder, RoundedCornerShape(16.dp)),
+                    colors = CardDefaults.cardColors(containerColor = GlassCardBg),
+                    shape = RoundedCornerShape(16.dp)
                 ) {
                     Column(
                         modifier = Modifier.padding(vertical = 4.dp),
@@ -196,9 +200,11 @@ fun SettingsScreen(
             // Home Screen Widget Shortcut Pinning Card
             item {
                 Card(
-                    modifier = Modifier.fillMaxWidth(),
-                    colors = CardDefaults.cardColors(containerColor = DeepNavySurface),
-                    shape = RoundedCornerShape(18.dp)
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .border(1.dp, GlassBorder, RoundedCornerShape(16.dp)),
+                    colors = CardDefaults.cardColors(containerColor = GlassCardBg),
+                    shape = RoundedCornerShape(16.dp)
                 ) {
                     Row(
                         modifier = Modifier
@@ -330,9 +336,11 @@ fun SettingsScreen(
 
             item {
                 Card(
-                    modifier = Modifier.fillMaxWidth(),
-                    colors = CardDefaults.cardColors(containerColor = ElevatedNavyCard),
-                    shape = RoundedCornerShape(18.dp)
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .border(1.dp, GlassBorder, RoundedCornerShape(16.dp)),
+                    colors = CardDefaults.cardColors(containerColor = GlassCardBg),
+                    shape = RoundedCornerShape(16.dp)
                 ) {
                     Column(
                         modifier = Modifier.padding(16.dp),
