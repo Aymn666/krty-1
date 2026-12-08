@@ -1,4 +1,5 @@
 import com.google.gms.googleservices.GoogleServicesPlugin.MissingGoogleServicesStrategy
+import java.util.Properties
 
 plugins {
   alias(libs.plugins.android.application)
@@ -8,6 +9,17 @@ plugins {
   alias(libs.plugins.google.services)
 }
 
+val versionPropsContent =
+  providers.fileContents(rootProject.layout.projectDirectory.file("version.properties")).asText.orElse("")
+val versionProps = Properties().apply {
+  val text = versionPropsContent.get()
+  if (text.isNotBlank()) {
+    load(text.reader())
+  }
+}
+val resolvedVersionCode = versionProps.getProperty("VERSION_CODE")?.trim()?.toIntOrNull() ?: 1
+val resolvedVersionName = versionProps.getProperty("VERSION_NAME")?.trim()?.takeIf { it.isNotEmpty() } ?: "1.0.0"
+
 android {
   namespace = "com.example"
   compileSdk { version = release(36) { minorApiLevel = 1 } }
@@ -16,8 +28,8 @@ android {
     applicationId = "com.aistudio.karti.yemxkp"
     minSdk = 26
     targetSdk = 35
-    versionCode = 1
-    versionName = "1.0"
+    versionCode = resolvedVersionCode
+    versionName = resolvedVersionName
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
@@ -38,6 +50,14 @@ android {
       keyAlias = "androiddebugkey"
       keyPassword = "android"
     }
+    // Internal development signing key ONLY (NOT for official Google Play Store publishing).
+    // Fixed inside the repository so personal APK updates install directly over previous builds.
+    create("internalRelease") {
+      storeFile = file("signing/karti-internal-release.jks")
+      storePassword = "kartiInternal2026"
+      keyAlias = "karti-internal"
+      keyPassword = "kartiInternal2026"
+    }
   }
 
   buildTypes {
@@ -53,6 +73,15 @@ android {
       // Do not remove or modify this signingConfig assignment. It is necessary for Android apps in
       // AI Studio.
       signingConfig = signingConfigs.getByName("debugConfig")
+    }
+    create("internalRelease") {
+      initWith(getByName("release"))
+      isDebuggable = false
+      isCrunchPngs = false
+      isMinifyEnabled = false
+      matchingFallbacks += listOf("release")
+      proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+      signingConfig = signingConfigs.getByName("internalRelease")
     }
   }
   compileOptions {

@@ -18,3 +18,5 @@ local.properties
 debug.keystore
 .build-outputs/
 *.jks
+!app/signing/karti-internal-release.jks
+
