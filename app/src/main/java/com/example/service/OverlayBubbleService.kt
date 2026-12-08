@@ -108,6 +108,7 @@ import com.example.R
 import com.example.SignalOptimizerActivity
 import com.example.data.local.LastCardByProviderStore
 import com.example.data.local.LastProviderCard
+import com.example.session.NetworkSession
 import com.example.ui.components.CardBeamQrModal
 import com.example.ui.components.ScannedCodeReviewPanel
 import com.example.ui.theme.CyanSecondary
@@ -298,7 +299,8 @@ class OverlayBubbleService :
     }
 
     private fun refreshLiveWifiState(hintSsid: String = "") {
-        val connected = LastCardByProviderStore.hasActiveWifiTransport(this)
+        val connected = LastCardByProviderStore.hasActiveWifiTransport(this) ||
+            KartiApplication.fromOrNull(this)?.networkSessionRepository?.currentSession?.value?.isWifiConnected == true
         isWifiConnected.value = connected
         if (!connected) {
             liveWifiSsid.value = ""
@@ -311,8 +313,6 @@ class OverlayBubbleService :
             if (resolved != CardDispatchCoordinator.detectedNetworkName.value) {
                 CardDispatchCoordinator.updateDetectedNetwork(this, resolved)
             }
-        } else {
-            liveWifiSsid.value = ""
         }
     }
 
@@ -671,49 +671,66 @@ class OverlayBubbleService :
             }
             setContent {
                 KartiTheme {
+                    val sessionRepo = remember(applicationContext) {
+                        KartiApplication.fromOrNull(applicationContext)?.networkSessionRepository
+                    }
+                    val fallbackSessionFlow = remember { MutableStateFlow(NetworkSession.Disconnected) }
+                    val currentSession by (sessionRepo?.currentSession ?: fallbackSessionFlow)
+                        .collectAsStateWithLifecycle()
                     val liveSsid by liveWifiSsid.collectAsStateWithLifecycle()
                     val detectedFallback by CardDispatchCoordinator.detectedNetworkName.collectAsStateWithLifecycle()
                     val storeVersion by LastCardByProviderStore.updatesFlow.collectAsStateWithLifecycle()
                     val openVersion by quickMenuOpenVersion.collectAsStateWithLifecycle()
 
-                    val displayedSsid = liveSsid.ifBlank { detectedFallback }
-                    val providerKey = remember(displayedSsid) {
-                        LastCardByProviderStore.getProviderKey(displayedSsid)
-                    }
-                    var matchedProviderCard by remember(displayedSsid, providerKey, storeVersion, openVersion) {
-                        mutableStateOf(
-                            LastCardByProviderStore.getLastCard(applicationContext, displayedSsid)
-                                ?: LastCardByProviderStore.getLastCardByProvider(applicationContext, providerKey)
+                    val initialLookup = remember(
+                        openVersion,
+                        storeVersion,
+                        currentSession.sessionId,
+                        currentSession.providerKey,
+                        currentSession.ssid,
+                        currentSession.isWifiConnected,
+                        liveSsid,
+                        detectedFallback
+                    ) {
+                        LastCardByProviderStore.readQuickMenuCardSync(
+                            context = applicationContext,
+                            liveSsid,
+                            emitDiagnostics = false
                         )
                     }
+                    var lookupOutcome by remember(initialLookup) { mutableStateOf(initialLookup) }
 
-                    LaunchedEffect(displayedSsid, providerKey, storeVersion, openVersion) {
-                        val fresh = LastCardByProviderStore.getLastCard(applicationContext, displayedSsid)
-                            ?: LastCardByProviderStore.getLastCardByProvider(applicationContext, providerKey)
-                        if (fresh != null) {
-                            matchedProviderCard = fresh
-                            if (BuildConfig.DEBUG) {
-                                Log.d(
-                                    "LAST_CARD",
-                                    "quickMenuRead open=$openVersion ver=$storeVersion ssid='$displayedSsid' key=$providerKey matched=${LastCardByProviderStore.maskCardCode(fresh.code)}"
-                                )
-                            }
-                        } else if (providerKey.isNotBlank()) {
-                            val migrated = LastCardByProviderStore.findRoomFallbackAndMigrate(
-                                context = applicationContext,
-                                ssidOrProvider = displayedSsid.ifBlank { providerKey }
+                    LaunchedEffect(
+                        openVersion,
+                        storeVersion,
+                        currentSession.sessionId,
+                        currentSession.providerKey,
+                        currentSession.ssid,
+                        currentSession.isWifiConnected,
+                        liveSsid,
+                        detectedFallback
+                    ) {
+                        lookupOutcome = LastCardByProviderStore.loadLastCardForQuickMenu(
+                            context = applicationContext,
+                            liveSsid,
+                            emitDiagnostics = true
+                        )
+                        if (BuildConfig.DEBUG) {
+                            Log.d(
+                                "LAST_CARD",
+                                "quickMenuRead open=$openVersion ver=$storeVersion " +
+                                    "src=${lookupOutcome.identity.source.name} " +
+                                    "ssid='${lookupOutcome.identity.ssid}' " +
+                                    "key=${lookupOutcome.identity.providerKey} " +
+                                    "readSrc=${lookupOutcome.readSource.name} " +
+                                    "matched=${lookupOutcome.card?.let { LastCardByProviderStore.maskCardCode(it.code) } ?: "null"}"
                             )
-                            matchedProviderCard = migrated
-                            if (BuildConfig.DEBUG) {
-                                Log.d(
-                                    "LAST_CARD",
-                                    "quickMenuRoomFallback open=$openVersion ver=$storeVersion ssid='$displayedSsid' key=$providerKey matched=${migrated?.let { LastCardByProviderStore.maskCardCode(it.code) } ?: "null"}"
-                                )
-                            }
-                        } else {
-                            matchedProviderCard = null
                         }
                     }
+
+                    val displayedSsid = lookupOutcome.identity.ssid
+                    val providerKey = lookupOutcome.identity.providerKey
+                    val matchedProviderCard = lookupOutcome.card
 
                     val selectedCard = selectedCardState.value
                     val activeBeamCode = beamCodeState.value

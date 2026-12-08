@@ -27,8 +27,8 @@ class AppVersionFormatterTest {
 
     @Test
     fun `build config version matches version properties value`() {
-        assertEquals("1.0.3", BuildConfig.VERSION_NAME)
-        assertEquals("v1.0.3", AppVersionFormatter.formattedAppVersion())
-        assertEquals("الإصدار: v1.0.3", AppVersionFormatter.formattedAppVersionLabel())
+        assertEquals("1.0.4", BuildConfig.VERSION_NAME)
+        assertEquals("v1.0.4", AppVersionFormatter.formattedAppVersion())
+        assertEquals("الإصدار: v1.0.4", AppVersionFormatter.formattedAppVersionLabel())
     }
 }

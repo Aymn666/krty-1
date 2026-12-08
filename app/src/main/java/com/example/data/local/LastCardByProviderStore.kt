@@ -11,6 +11,15 @@ import android.os.Build
 import android.util.Log
 import com.example.BuildConfig
 import com.example.KartiApplication
+import com.example.service.CardDispatchCoordinator
+import com.example.session.NetworkIdentityNormalizer
+import com.example.session.NetworkSession
+import com.example.session.diagnostics.LastCardDiagnosticEventType
+import com.example.session.diagnostics.LastCardDiagnosticStore
+import com.example.session.diagnostics.LastCardIdentityResolution
+import com.example.session.diagnostics.LastCardIdentitySource
+import com.example.session.diagnostics.LastCardReadSource
+import com.example.session.diagnostics.LastCardSaveResultStatus
 import com.example.utils.WifiPortalHelper
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -25,6 +34,25 @@ data class LastProviderCard(
     val ssid: String = "",
     val time: Long = 0L,
     val providerKey: String = ""
+)
+
+data class SaveLastCardOutcome(
+    val status: LastCardSaveResultStatus,
+    val providerKey: String = "",
+    val ssid: String = "",
+    val storedKey: String = "",
+    val skipReason: String? = null
+) {
+    val saved: Boolean get() = status == LastCardSaveResultStatus.SUCCESS
+}
+
+data class LastCardLookupOutcome(
+    val card: LastProviderCard? = null,
+    val identity: LastCardIdentityResolution = LastCardIdentityResolution(),
+    val storedKey: String = "",
+    val hasStoredKey: Boolean = false,
+    val readSource: LastCardReadSource = LastCardReadSource.NONE,
+    val disableReason: String = "لا يوجد كرت سابق لهذه الشبكة"
 )
 
 /**
@@ -86,33 +114,10 @@ object LastCardByProviderStore {
         }
     }
 
-    fun getProviderKey(ssid: String?): String {
-        val cleaned = cleanRawSsid(ssid)
-        if (cleaned.isBlank()) return ""
-
-        // Step 1: Remove directional marks & separators BEFORE any splitting or matching.
-        val compact = cleaned
-            .uppercase(Locale.ROOT)
-            .trim()
-            .replace(Regex("[\\u200E\\u200F\\u202A-\\u202E\\u200B\\uFEFF]"), "")
-            .replace(Regex("[\\s.#_\\-]+"), "")
-
-        // Step 2: Check provider root keywords on the compacted string.
-        return when {
-            compact.contains("FADHAA") || compact.contains("FADHA") -> "FADHA"
-            compact.contains("AQAMAR") || compact.contains("AGMAR") || compact.contains("AQMAR") -> "AQAMAR"
-            compact.contains("SPIDER") -> "SPIDER"
-            compact.contains("ATAQ") -> "ATAQ"
-            compact.contains("STEP") || compact.contains("STPE") -> "STEP"
-            compact.contains("ALHADATH") || compact.contains("HADATH") -> "AL_HADATH"
-            else -> compact
-                .replace("NET", "")
-                .replace("WIFI", "")
-                .replace(Regex("(2G|4G|5G)$"), "")
-                .replace(Regex("\\d+$"), "")
-                .ifBlank { cleaned.uppercase(Locale.ROOT).trim() }
-        }
-    }
+    /**
+     * Centralized provider extraction delegated directly to [NetworkIdentityNormalizer.providerKey].
+     */
+    fun getProviderKey(ssid: String?): String = NetworkIdentityNormalizer.providerKey(ssid)
 
     fun maskCardCode(code: String): String {
         val clean = code.trim()
@@ -121,6 +126,85 @@ object LastCardByProviderStore {
         } else {
             clean
         }
+    }
+
+    /**
+     * Resolves network identity strictly for the "Last Card for This Network" feature.
+     * Priority 1: Single [KartiApplication.networkSessionRepository] snapshot when connected & valid.
+     * Priority 2: Safe current-attempt / live-Wi-Fi fallback (never `SettingsDataStore.lastNetworkName`
+     *             and never stale SSIDs after an explicit `NetworkSessionRepository.onWifiLost`).
+     */
+    fun resolveLastCardIdentity(
+        context: Context,
+        vararg fallbackCandidates: String?,
+        allowDetectedCoordinatorFallback: Boolean = true,
+        allowAttemptCandidatesWhenDisconnected: Boolean = false
+    ): LastCardIdentityResolution {
+        val appContext = context.applicationContext
+        val session = readActiveNetworkSession(appContext)
+        if (session != null && session.isWifiConnected && !session.isSsidMissing) {
+            val cleanSessionSsid = cleanRawSsid(session.ssid)
+            val cleanProvider = session.providerKey.trim().uppercase(Locale.ROOT)
+                .ifBlank { getProviderKey(cleanSessionSsid) }
+            if (cleanSessionSsid.isNotBlank() && cleanProvider.isNotBlank()) {
+                return LastCardIdentityResolution(
+                    ssid = cleanSessionSsid,
+                    providerKey = cleanProvider,
+                    source = LastCardIdentitySource.NETWORK_SESSION,
+                    sessionId = session.sessionId
+                )
+            }
+        }
+
+        val explicitlyDisconnected = session != null && !session.isWifiConnected && session.lastUpdatedAt > 0L
+
+        if (!explicitlyDisconnected || allowAttemptCandidatesWhenDisconnected) {
+            for (candidate in fallbackCandidates) {
+                val cleaned = cleanRawSsid(candidate)
+                val provider = getProviderKey(cleaned)
+                if (cleaned.isNotBlank() && provider.isNotBlank()) {
+                    return LastCardIdentityResolution(
+                        ssid = cleaned,
+                        providerKey = provider,
+                        source = LastCardIdentitySource.LEGACY_FALLBACK,
+                        sessionId = session?.sessionId.orEmpty()
+                    )
+                }
+            }
+        }
+
+        if (!explicitlyDisconnected || hasActiveWifiTransport(appContext)) {
+            val live = resolveCurrentWifiSsid(appContext)
+            val liveProvider = getProviderKey(live)
+            if (live.isNotBlank() && liveProvider.isNotBlank()) {
+                return LastCardIdentityResolution(
+                    ssid = live,
+                    providerKey = liveProvider,
+                    source = LastCardIdentitySource.LEGACY_FALLBACK,
+                    sessionId = session?.sessionId.orEmpty()
+                )
+            }
+        }
+
+        if (allowDetectedCoordinatorFallback && !explicitlyDisconnected) {
+            val detected = cleanRawSsid(CardDispatchCoordinator.detectedNetworkName.value)
+            val detectedProvider = getProviderKey(detected)
+            if (detected.isNotBlank() && detectedProvider.isNotBlank()) {
+                return LastCardIdentityResolution(
+                    ssid = detected,
+                    providerKey = detectedProvider,
+                    source = LastCardIdentitySource.LEGACY_FALLBACK,
+                    sessionId = session?.sessionId.orEmpty()
+                )
+            }
+        }
+
+        return LastCardIdentityResolution(
+            ssid = "",
+            providerKey = "",
+            source = LastCardIdentitySource.NONE,
+            sessionId = session?.sessionId.orEmpty()
+        )
     }
 
     /**
@@ -133,43 +217,140 @@ object LastCardByProviderStore {
         cardCode: String,
         time: Long = System.currentTimeMillis()
     ): Boolean {
+        val cleanSsid = cleanRawSsid(ssid)
+        val provider = getProviderKey(cleanSsid)
+        return saveSuccessfulCardForAttempt(
+            context = context,
+            fixedSsid = cleanSsid,
+            fixedProviderKey = provider,
+            cardCode = cardCode,
+            identitySource = LastCardIdentitySource.LEGACY_FALLBACK,
+            time = time
+        ).saved
+    }
+
+    /**
+     * Commits a verified login card using attempt-frozen identity values (`fixedSsid`, `fixedProviderKey`)
+     * and records privacy-safe diagnostic outcomes.
+     */
+    fun saveSuccessfulCardForAttempt(
+        context: Context,
+        fixedSsid: String,
+        fixedProviderKey: String = "",
+        cardCode: String,
+        identitySource: LastCardIdentitySource = LastCardIdentitySource.LEGACY_FALLBACK,
+        time: Long = System.currentTimeMillis()
+    ): SaveLastCardOutcome {
         val appContext = context.applicationContext
         ensureListenerRegistered(appContext)
+        val diag = LastCardDiagnosticStore.getInstance(appContext)
 
-        val cleanSsid = cleanRawSsid(ssid)
         val cleanCode = cardCode.trim()
-        val providerKey = getProviderKey(cleanSsid)
+        val maskedCode = maskCardCode(cleanCode)
+        val cleanSsid = cleanRawSsid(fixedSsid)
+        val resolvedProvider = fixedProviderKey.trim().uppercase(Locale.ROOT)
+            .ifBlank { getProviderKey(cleanSsid) }
+        val keyName = if (resolvedProvider.isNotBlank()) codeKey(resolvedProvider) else ""
+
+        diag.recordSaveAttempt(
+            ssid = cleanSsid,
+            providerKey = resolvedProvider,
+            identitySource = identitySource,
+            storedKey = keyName,
+            maskedCode = maskedCode
+        )
+
+        if (cleanCode.isBlank()) {
+            diag.recordSaveSkipped(
+                eventType = LastCardDiagnosticEventType.LAST_CARD_SAVE_SKIPPED_NO_CODE,
+                ssid = cleanSsid,
+                providerKey = resolvedProvider,
+                identitySource = identitySource,
+                storedKey = keyName,
+                maskedCode = "",
+                reason = "card_code_blank"
+            )
+            debugLog("saveSkipped reason=card_code_blank providerKey='$resolvedProvider'")
+            return SaveLastCardOutcome(
+                status = LastCardSaveResultStatus.SKIPPED,
+                providerKey = resolvedProvider,
+                ssid = cleanSsid,
+                storedKey = keyName,
+                skipReason = "card_code_blank"
+            )
+        }
 
         if (cleanSsid.isBlank() ||
             cleanSsid.equals(UNKNOWN_SSID, ignoreCase = true) ||
-            cleanCode.isBlank() ||
-            providerKey.isBlank()
+            resolvedProvider.isBlank()
         ) {
-            debugLog(
-                "saveSkipped ssid='$cleanSsid' providerKey='$providerKey' codeBlank=${cleanCode.isBlank()}"
+            diag.recordSaveSkipped(
+                eventType = LastCardDiagnosticEventType.LAST_CARD_SAVE_SKIPPED_NO_NETWORK,
+                ssid = cleanSsid,
+                providerKey = resolvedProvider,
+                identitySource = identitySource,
+                storedKey = keyName,
+                maskedCode = maskedCode,
+                reason = "network_identity_missing"
             )
-            return false
+            debugLog("saveSkipped reason=network_identity_missing ssid='$cleanSsid' providerKey='$resolvedProvider'")
+            return SaveLastCardOutcome(
+                status = LastCardSaveResultStatus.SKIPPED,
+                providerKey = resolvedProvider,
+                ssid = cleanSsid,
+                storedKey = keyName,
+                skipReason = "network_identity_missing"
+            )
         }
 
         val committed = synchronized(lock) {
             runCatching {
                 prefs(appContext)
                     .edit()
-                    .putString(codeKey(providerKey), cleanCode)
-                    .putString(ssidKey(providerKey), cleanSsid)
-                    .putLong(timeKey(providerKey), time)
+                    .putString(keyName, cleanCode)
+                    .putString(ssidKey(resolvedProvider), cleanSsid)
+                    .putLong(timeKey(resolvedProvider), time)
                     .commit()
             }.getOrDefault(false)
         }
 
         if (committed) {
             bumpVersion()
+            diag.recordSaveSuccess(
+                ssid = cleanSsid,
+                providerKey = resolvedProvider,
+                identitySource = identitySource,
+                storedKey = keyName,
+                maskedCode = maskedCode,
+                savedTimeMs = time
+            )
+            debugLog(
+                "saveResult providerKey=$resolvedProvider ssid='$cleanSsid' masked=$maskedCode committed=true"
+            )
+            return SaveLastCardOutcome(
+                status = LastCardSaveResultStatus.SUCCESS,
+                providerKey = resolvedProvider,
+                ssid = cleanSsid,
+                storedKey = keyName
+            )
+        } else {
+            diag.recordSaveFailed(
+                ssid = cleanSsid,
+                providerKey = resolvedProvider,
+                identitySource = identitySource,
+                storedKey = keyName,
+                maskedCode = maskedCode,
+                reason = "shared_prefs_commit_returned_false"
+            )
+            debugLog("saveFailed providerKey=$resolvedProvider ssid='$cleanSsid' committed=false")
+            return SaveLastCardOutcome(
+                status = LastCardSaveResultStatus.FAILED,
+                providerKey = resolvedProvider,
+                ssid = cleanSsid,
+                storedKey = keyName,
+                skipReason = "shared_prefs_commit_returned_false"
+            )
         }
-
-        debugLog(
-            "saveResult providerKey=$providerKey ssid='$cleanSsid' masked=${maskCardCode(cleanCode)} committed=$committed"
-        )
-        return committed
     }
 
     fun getLastCard(context: Context, ssid: String): LastProviderCard? {
@@ -259,8 +440,200 @@ object LastCardByProviderStore {
     }
 
     /**
+     * Synchronous Quick-Menu lookup backed by `NetworkSessionRepository` first, then safe fallback.
+     * Matches purely by unified `providerKey` (`last_card_code_<PROVIDER>`), never full SSID equality.
+     */
+    fun readQuickMenuCardSync(
+        context: Context,
+        vararg liveHints: String?,
+        emitDiagnostics: Boolean = true
+    ): LastCardLookupOutcome {
+        val appContext = context.applicationContext
+        val identity = resolveLastCardIdentity(
+            context = appContext,
+            *liveHints,
+            allowDetectedCoordinatorFallback = true,
+            allowAttemptCandidatesWhenDisconnected = false
+        )
+        if (identity.providerKey.isBlank()) {
+            val reason = "تعذر تحديد هوية الشبكة الحالية"
+            if (emitDiagnostics) {
+                LastCardDiagnosticStore.getInstance(appContext).recordReadOutcome(
+                    bubbleSsid = identity.ssid,
+                    bubbleProviderKey = "",
+                    identitySource = identity.source,
+                    storedKey = "",
+                    hasStoredKey = false,
+                    cardFound = false,
+                    maskedCardCode = "",
+                    lastSavedTimeMs = 0L,
+                    lastSavedSsid = "",
+                    readSource = LastCardReadSource.NONE,
+                    buttonDisableReason = reason,
+                    emitBubbleRefresh = true
+                )
+            }
+            return LastCardLookupOutcome(
+                card = null,
+                identity = identity,
+                storedKey = "",
+                hasStoredKey = false,
+                readSource = LastCardReadSource.NONE,
+                disableReason = reason
+            )
+        }
+
+        val expectedKey = codeKey(identity.providerKey)
+        val hasExactKey = prefs(appContext).contains(expectedKey) &&
+            !prefs(appContext).getString(expectedKey, null).isNullOrBlank()
+        val match = getLastCardByProvider(appContext, identity.providerKey)
+        if (match != null && match.code.isNotBlank()) {
+            val actualKey = codeKey(match.providerKey.ifBlank { identity.providerKey })
+            if (emitDiagnostics) {
+                LastCardDiagnosticStore.getInstance(appContext).recordReadOutcome(
+                    bubbleSsid = identity.ssid,
+                    bubbleProviderKey = identity.providerKey,
+                    identitySource = identity.source,
+                    storedKey = actualKey,
+                    hasStoredKey = true,
+                    cardFound = true,
+                    maskedCardCode = maskCardCode(match.code),
+                    lastSavedTimeMs = match.time,
+                    lastSavedSsid = match.ssid,
+                    readSource = LastCardReadSource.SHARED_PREFERENCES,
+                    buttonDisableReason = "مفعّل",
+                    emitBubbleRefresh = true
+                )
+            }
+            return LastCardLookupOutcome(
+                card = match,
+                identity = identity,
+                storedKey = actualKey,
+                hasStoredKey = true,
+                readSource = LastCardReadSource.SHARED_PREFERENCES,
+                disableReason = "مفعّل"
+            )
+        }
+
+        val reason = "لا يوجد كرت سابق لهذه الشبكة"
+        if (emitDiagnostics) {
+            LastCardDiagnosticStore.getInstance(appContext).recordReadOutcome(
+                bubbleSsid = identity.ssid,
+                bubbleProviderKey = identity.providerKey,
+                identitySource = identity.source,
+                storedKey = expectedKey,
+                hasStoredKey = hasExactKey,
+                cardFound = false,
+                maskedCardCode = "",
+                lastSavedTimeMs = 0L,
+                lastSavedSsid = "",
+                readSource = LastCardReadSource.NONE,
+                buttonDisableReason = reason,
+                emitBubbleRefresh = true
+            )
+        }
+        return LastCardLookupOutcome(
+            card = null,
+            identity = identity,
+            storedKey = expectedKey,
+            hasStoredKey = hasExactKey,
+            readSource = LastCardReadSource.NONE,
+            disableReason = reason
+        )
+    }
+
+    /**
+     * Full Quick-Menu lookup: reads SharedPreferences first and checks Room fallback once if absent.
+     */
+    suspend fun loadLastCardForQuickMenu(
+        context: Context,
+        vararg liveHints: String?,
+        emitDiagnostics: Boolean = true
+    ): LastCardLookupOutcome {
+        val appContext = context.applicationContext
+        val syncOutcome = readQuickMenuCardSync(
+            context = appContext,
+            *liveHints,
+            emitDiagnostics = false
+        )
+        if (syncOutcome.card != null) {
+            if (emitDiagnostics) {
+                LastCardDiagnosticStore.getInstance(appContext).recordReadOutcome(
+                    bubbleSsid = syncOutcome.identity.ssid,
+                    bubbleProviderKey = syncOutcome.identity.providerKey,
+                    identitySource = syncOutcome.identity.source,
+                    storedKey = syncOutcome.storedKey,
+                    hasStoredKey = true,
+                    cardFound = true,
+                    maskedCardCode = maskCardCode(syncOutcome.card.code),
+                    lastSavedTimeMs = syncOutcome.card.time,
+                    lastSavedSsid = syncOutcome.card.ssid,
+                    readSource = LastCardReadSource.SHARED_PREFERENCES,
+                    buttonDisableReason = "مفعّل",
+                    emitBubbleRefresh = true
+                )
+            }
+            return syncOutcome
+        }
+
+        val providerKey = syncOutcome.identity.providerKey
+        if (providerKey.isNotBlank()) {
+            val migrated = findRoomFallbackAndMigrate(
+                context = appContext,
+                ssidOrProvider = syncOutcome.identity.ssid.ifBlank { providerKey }
+            )
+            if (migrated != null && migrated.code.isNotBlank()) {
+                val actualKey = codeKey(migrated.providerKey.ifBlank { providerKey })
+                if (emitDiagnostics) {
+                    LastCardDiagnosticStore.getInstance(appContext).recordReadOutcome(
+                        bubbleSsid = syncOutcome.identity.ssid,
+                        bubbleProviderKey = providerKey,
+                        identitySource = syncOutcome.identity.source,
+                        storedKey = actualKey,
+                        hasStoredKey = true,
+                        cardFound = true,
+                        maskedCardCode = maskCardCode(migrated.code),
+                        lastSavedTimeMs = migrated.time,
+                        lastSavedSsid = migrated.ssid,
+                        readSource = LastCardReadSource.ROOM_MIGRATION,
+                        buttonDisableReason = "مفعّل",
+                        emitBubbleRefresh = true,
+                        migratedFromRoom = true
+                    )
+                }
+                return LastCardLookupOutcome(
+                    card = migrated,
+                    identity = syncOutcome.identity,
+                    storedKey = actualKey,
+                    hasStoredKey = true,
+                    readSource = LastCardReadSource.ROOM_MIGRATION,
+                    disableReason = "مفعّل"
+                )
+            }
+        }
+
+        if (emitDiagnostics) {
+            LastCardDiagnosticStore.getInstance(appContext).recordReadOutcome(
+                bubbleSsid = syncOutcome.identity.ssid,
+                bubbleProviderKey = syncOutcome.identity.providerKey,
+                identitySource = syncOutcome.identity.source,
+                storedKey = syncOutcome.storedKey,
+                hasStoredKey = syncOutcome.hasStoredKey,
+                cardFound = false,
+                maskedCardCode = "",
+                lastSavedTimeMs = 0L,
+                lastSavedSsid = "",
+                readSource = LastCardReadSource.NONE,
+                buttonDisableReason = syncOutcome.disableReason,
+                emitBubbleRefresh = true
+            )
+        }
+        return syncOutcome
+    }
+
+    /**
      * Fallback lookup in Room for confirmed/submitted cards (`isAutoSubmitted == true`, ordered by scannedAt DESC).
-     * Migrates a matching record once into SharedPreferences flat keys.
+     * Never matches rows with blank `networkName`; migrates a valid match once into SharedPreferences flat keys.
      */
     suspend fun findRoomFallbackAndMigrate(
         context: Context,
@@ -284,21 +657,30 @@ object LastCardByProviderStore {
         val matchingRecord = submittedCards.firstOrNull { record ->
             val cleanCode = record.cardCode.trim()
             val cleanNet = cleanRawSsid(record.networkName)
-            cleanCode.isNotBlank() &&
+            record.isAutoSubmitted &&
+                cleanCode.isNotBlank() &&
                 cleanNet.isNotBlank() &&
                 getProviderKey(cleanNet) == targetKey
         } ?: return null
 
         val cleanNet = cleanRawSsid(matchingRecord.networkName)
         val cleanCode = matchingRecord.cardCode.trim()
-        saveSuccessfulCard(
-            context = appContext,
-            ssid = cleanNet,
-            cardCode = cleanCode,
-            time = matchingRecord.scannedAt
-        )
+        val migratedKey = codeKey(targetKey)
+        val committed = synchronized(lock) {
+            runCatching {
+                prefs(appContext)
+                    .edit()
+                    .putString(migratedKey, cleanCode)
+                    .putString(ssidKey(targetKey), cleanNet)
+                    .putLong(timeKey(targetKey), matchingRecord.scannedAt)
+                    .commit()
+            }.getOrDefault(false)
+        }
+        if (committed) {
+            bumpVersion()
+        }
         debugLog(
-            "roomFallbackMigrated providerKey=$targetKey roomSsid='$cleanNet' masked=${maskCardCode(cleanCode)}"
+            "roomFallbackMigrated providerKey=$targetKey roomSsid='$cleanNet' masked=${maskCardCode(cleanCode)} committed=$committed"
         )
 
         return LastProviderCard(
@@ -360,21 +742,13 @@ object LastCardByProviderStore {
         return ""
     }
 
-    fun cleanRawSsid(raw: String?): String {
-        var cleaned = raw
-            ?.replace(Regex("[\\u200E\\u200F\\u202A-\\u202E\\u200B\\uFEFF]"), "")
-            ?.trim()
-            .orEmpty()
-        if (cleaned.length >= 2 && cleaned.startsWith("\"") && cleaned.endsWith("\"")) {
-            cleaned = cleaned.substring(1, cleaned.length - 1).trim()
-        }
-        if (cleaned.isBlank() ||
-            cleaned.equals(UNKNOWN_SSID, ignoreCase = true) ||
-            cleaned.equals("شبكة غير معروفة", ignoreCase = true)
-        ) {
-            return ""
-        }
-        return cleaned
+    fun cleanRawSsid(raw: String?): String = NetworkIdentityNormalizer.cleanSsid(raw)
+
+    private fun readActiveNetworkSession(appContext: Context): NetworkSession? {
+        return KartiApplication.fromOrNull(appContext)
+            ?.networkSessionRepository
+            ?.currentSession
+            ?.value
     }
 
     private fun tryMigrateLegacyJsonEntry(
@@ -431,3 +805,4 @@ object LastCardByProviderStore {
         }
     }
 }
+

@@ -52,6 +52,9 @@ import com.example.KartiApplication
 import com.example.MainActivity
 import com.example.R
 import com.example.data.local.LastCardByProviderStore
+import com.example.data.local.SaveLastCardOutcome
+import com.example.session.NetworkIdentityNormalizer
+import com.example.session.diagnostics.LastCardIdentitySource
 import com.example.ui.components.SilentLoginStatusPill
 import com.example.ui.theme.KartiTheme
 import com.example.utils.PermissionHelper
@@ -93,8 +96,19 @@ class SilentPortalLoginService :
     private var statusPillView: ComposeView? = null
     private var webView: WebView? = null
 
+    internal data class AttemptSnapshot(
+        val attemptId: Long,
+        val fixedCardCode: String,
+        val fixedSsid: String,
+        val fixedProviderKey: String,
+        val fixedSessionId: String,
+        val identitySource: LastCardIdentitySource
+    )
+
     private var activeCode: String = ""
     private var activeNetworkName: String = ""
+    private var attemptSeq: Long = 0L
+    private var currentAttemptSnapshot: AttemptSnapshot? = null
     private var initialLoginUrl: String? = null
     private var currentUrl: String = ""
     private var capturedJsAlert: String = ""
@@ -128,23 +142,16 @@ class SilentPortalLoginService :
         }
 
         val networkExtra = intent?.getStringExtra(EXTRA_NETWORK_NAME).orEmpty()
-        activeCode = code
-        activeNetworkName = LastCardByProviderStore.resolveBestNetworkSsid(
-            applicationContext,
-            networkExtra,
-            CardDispatchCoordinator.detectedNetworkName.value
+        val attemptId = ++attemptSeq
+        val frozenAttempt = freezeAttemptSnapshot(
+            context = applicationContext,
+            attemptId = attemptId,
+            cardCode = code,
+            fallbackSsid = networkExtra
         )
-        if (activeNetworkName.isBlank()) {
-            lifecycleScope.launch {
-                val app = applicationContext as? KartiApplication ?: return@launch
-                val savedNet = LastCardByProviderStore.cleanRawSsid(
-                    app.settingsDataStore.settingsFlow.first().lastNetworkName
-                )
-                if (savedNet.isNotBlank() && activeNetworkName.isBlank()) {
-                    activeNetworkName = savedNet
-                }
-            }
-        }
+        currentAttemptSnapshot = frozenAttempt
+        activeCode = frozenAttempt.fixedCardCode
+        activeNetworkName = frozenAttempt.fixedSsid
 
         startLoginAttempt()
         return START_NOT_STICKY
@@ -470,8 +477,24 @@ class SilentPortalLoginService :
         if (injectionAttempts >= 3) return
 
         injectionAttempts++
+        val attempt = currentAttemptSnapshot ?: freezeAttemptSnapshot(
+            context = applicationContext,
+            attemptId = attemptSeq,
+            cardCode = activeCode,
+            fallbackSsid = activeNetworkName
+        ).also { currentAttemptSnapshot = it }
+        // Refresh network identity right before injecting if session gained a verified SSID.
+        val refreshedBeforeSubmit = freezeAttemptSnapshot(
+            context = applicationContext,
+            attemptId = attempt.attemptId,
+            cardCode = attempt.fixedCardCode,
+            fallbackSsid = attempt.fixedSsid
+        )
+        currentAttemptSnapshot = refreshedBeforeSubmit
+        activeNetworkName = refreshedBeforeSubmit.fixedSsid
+
         val script = WifiPortalHelper.buildAutoFillAndSubmitScript(
-            code = activeCode,
+            code = refreshedBeforeSubmit.fixedCardCode,
             autoClick = true
         )
         wv.evaluateJavascript(script) { raw ->
@@ -699,20 +722,19 @@ class SilentPortalLoginService :
             "✅ تم الاتصال بالشبكة بنجاح"
         }
 
-        val fixedCode = activeCode.trim()
-        val fixedSsid = LastCardByProviderStore.resolveBestNetworkSsid(
-            applicationContext,
-            LastCardByProviderStore.resolveCurrentWifiSsid(applicationContext),
-            CardDispatchCoordinator.detectedNetworkName.value,
-            activeNetworkName
+        val attempt = currentAttemptSnapshot ?: freezeAttemptSnapshot(
+            context = applicationContext,
+            attemptId = attemptSeq,
+            cardCode = activeCode,
+            fallbackSsid = activeNetworkName
         )
-        if (fixedSsid.isNotBlank()) {
-            LastCardByProviderStore.saveSuccessfulCard(
-                context = applicationContext,
-                ssid = fixedSsid,
-                cardCode = fixedCode
-            )
-        }
+        val saveOutcome = commitLastCardForConfirmedAttempt(
+            context = applicationContext,
+            attempt = attempt
+        )
+        val fixedCode = attempt.fixedCardCode
+        val fixedSsid = saveOutcome.ssid.ifBlank { attempt.fixedSsid }
+
         CardDispatchCoordinator.markPortalLoginSuccess(
             context = applicationContext,
             code = fixedCode,
@@ -721,7 +743,7 @@ class SilentPortalLoginService :
         CardDispatchCoordinator.updateSilentLoginState(
             SilentLoginState.Success(
                 code = fixedCode,
-                networkName = fixedSsid.ifBlank { activeNetworkName },
+                networkName = fixedSsid,
                 balanceText = balanceText,
                 timeLeftText = timeLeftText,
                 statusDetails = statusDetails
@@ -737,25 +759,10 @@ class SilentPortalLoginService :
 
         lifecycleScope.launch {
             val app = applicationContext as? KartiApplication
-            val resolvedForPersist = if (fixedSsid.isNotBlank()) {
-                fixedSsid
-            } else {
-                val storedNet = LastCardByProviderStore.cleanRawSsid(
-                    app?.settingsDataStore?.settingsFlow?.first()?.lastNetworkName
-                )
-                if (storedNet.isNotBlank()) {
-                    LastCardByProviderStore.saveSuccessfulCard(
-                        context = applicationContext,
-                        ssid = storedNet,
-                        cardCode = fixedCode
-                    )
-                }
-                storedNet
-            }
             app?.settingsDataStore?.saveLastBalanceInfo(
                 balanceText = balanceText,
                 timeLeftText = timeLeftText,
-                networkName = resolvedForPersist.ifBlank { activeNetworkName },
+                networkName = fixedSsid,
                 cardCode = fixedCode
             )
             val vibrate = app?.settingsDataStore?.settingsFlow?.first()?.vibrationEnabled ?: true
@@ -933,5 +940,58 @@ class SilentPortalLoginService :
         private const val LOGIN_TIMEOUT_MS = 25_000L
         private const val SUCCESS_DISMISS_DELAY_MS = 6_000L
         private const val ERROR_DISMISS_DELAY_MS = 6_000L
+
+        internal fun freezeAttemptSnapshot(
+            context: android.content.Context,
+            attemptId: Long,
+            cardCode: String,
+            fallbackSsid: String = ""
+        ): AttemptSnapshot {
+            val identity = LastCardByProviderStore.resolveLastCardIdentity(
+                context = context.applicationContext,
+                fallbackSsid,
+                allowDetectedCoordinatorFallback = true,
+                allowAttemptCandidatesWhenDisconnected = true
+            )
+            return AttemptSnapshot(
+                attemptId = attemptId,
+                fixedCardCode = cardCode.trim(),
+                fixedSsid = identity.ssid,
+                fixedProviderKey = identity.providerKey,
+                fixedSessionId = identity.sessionId,
+                identitySource = identity.source
+            )
+        }
+
+        internal fun commitLastCardForConfirmedAttempt(
+            context: android.content.Context,
+            attempt: AttemptSnapshot
+        ): SaveLastCardOutcome {
+            val appContext = context.applicationContext
+            val liveIdentity = LastCardByProviderStore.resolveLastCardIdentity(
+                context = appContext,
+                attempt.fixedSsid,
+                allowDetectedCoordinatorFallback = true,
+                allowAttemptCandidatesWhenDisconnected = true
+            )
+            val finalSsid = liveIdentity.ssid.ifBlank { attempt.fixedSsid }
+            val finalProvider = liveIdentity.providerKey.ifBlank {
+                attempt.fixedProviderKey.ifBlank {
+                    NetworkIdentityNormalizer.providerKey(finalSsid)
+                }
+            }
+            val source = if (liveIdentity.source != LastCardIdentitySource.NONE) {
+                liveIdentity.source
+            } else {
+                attempt.identitySource
+            }
+            return LastCardByProviderStore.saveSuccessfulCardForAttempt(
+                context = appContext,
+                fixedSsid = finalSsid,
+                fixedProviderKey = finalProvider,
+                cardCode = attempt.fixedCardCode,
+                identitySource = source
+            )
+        }
     }
 }

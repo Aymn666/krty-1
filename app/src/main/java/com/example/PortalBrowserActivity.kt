@@ -103,11 +103,14 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.local.KartiSettings
 import com.example.data.local.LastCardByProviderStore
+import com.example.data.local.SaveLastCardOutcome
 import com.example.ocr.OcrAnalyzer
 import com.example.ocr.OcrScanState
 import com.example.service.CardDispatchCoordinator
 import com.example.service.OcrLiveStatusBanner
 import com.example.service.OverlayBubbleService
+import com.example.session.NetworkIdentityNormalizer
+import com.example.session.diagnostics.LastCardIdentitySource
 import com.example.ui.components.CameraScannerViewfinderBox
 import com.example.ui.components.ScannedCodeReviewPanel
 import com.example.ui.theme.AmberWarning
@@ -201,6 +204,49 @@ class PortalBrowserActivity : ComponentActivity() {
         const val EXTRA_NETWORK_NAME = "extra_network_name"
         const val EXTRA_AUTO_SUBMIT_ON_LOCK = "extra_auto_submit_on_lock"
         const val EXTRA_FORCE_AUTO_CLICK = "extra_force_auto_click"
+
+        internal fun saveVerifiedSubmissionLastCard(
+            context: android.content.Context,
+            wasActuallySubmitted: Boolean,
+            isConfirmedStatusPage: Boolean,
+            hasPortalError: Boolean,
+            submittedCardCode: String?,
+            submittedNetworkName: String,
+            submittedProviderKey: String,
+            submittedIdentitySource: LastCardIdentitySource,
+            fallbackNetworkName: String = ""
+        ): SaveLastCardOutcome? {
+            if (!wasActuallySubmitted || !isConfirmedStatusPage || hasPortalError) {
+                return null
+            }
+            val code = submittedCardCode?.trim().orEmpty()
+            if (code.isBlank()) return null
+
+            val appContext = context.applicationContext
+            val liveIdentity = LastCardByProviderStore.resolveLastCardIdentity(
+                context = appContext,
+                submittedNetworkName,
+                fallbackNetworkName,
+                allowDetectedCoordinatorFallback = true,
+                allowAttemptCandidatesWhenDisconnected = true
+            )
+            val finalSsid = liveIdentity.ssid.ifBlank { submittedNetworkName }
+            val finalProvider = liveIdentity.providerKey.ifBlank {
+                submittedProviderKey.ifBlank { NetworkIdentityNormalizer.providerKey(finalSsid) }
+            }
+            val finalSource = if (liveIdentity.source != LastCardIdentitySource.NONE) {
+                liveIdentity.source
+            } else {
+                submittedIdentitySource
+            }
+            return LastCardByProviderStore.saveSuccessfulCardForAttempt(
+                context = appContext,
+                fixedSsid = finalSsid,
+                fixedProviderKey = finalProvider,
+                cardCode = code,
+                identitySource = finalSource
+            )
+        }
     }
 }
 
@@ -238,6 +284,8 @@ private fun PortalBrowserScreen(
     var lastSubmittedCode by remember { mutableStateOf<String?>(null) }
     var submittedCardCode by remember { mutableStateOf<String?>(null) }
     var submittedNetworkName by remember { mutableStateOf("") }
+    var submittedProviderKey by remember { mutableStateOf("") }
+    var submittedIdentitySource by remember { mutableStateOf(LastCardIdentitySource.NONE) }
     var savedSuccessForCurrentSubmission by remember { mutableStateOf(false) }
     var isOnBalancePage by remember { mutableStateOf(false) }
     var balancePromptDismissed by remember { mutableStateOf(false) }
@@ -313,23 +361,22 @@ private fun PortalBrowserScreen(
                 isOnBalancePage = true
                 portalErrorDetected = false
                 statusBannerText = null
-                val confirmedCode = (submittedCardCode ?: lastSubmittedCode)?.trim()
-                if (!confirmedCode.isNullOrBlank() && !savedSuccessForCurrentSubmission) {
+                val confirmedCode = submittedCardCode?.trim()
+                if (hasSubmittedCode && !confirmedCode.isNullOrBlank() && !savedSuccessForCurrentSubmission) {
                     savedSuccessForCurrentSubmission = true
-                    val confirmedSsid = LastCardByProviderStore.resolveBestNetworkSsid(
-                        context.applicationContext,
-                        submittedNetworkName,
-                        LastCardByProviderStore.resolveCurrentWifiSsid(context.applicationContext),
-                        CardDispatchCoordinator.detectedNetworkName.value,
-                        networkName
+                    val saveOutcome = PortalBrowserActivity.saveVerifiedSubmissionLastCard(
+                        context = context.applicationContext,
+                        wasActuallySubmitted = hasSubmittedCode,
+                        isConfirmedStatusPage = true,
+                        hasPortalError = false,
+                        submittedCardCode = confirmedCode,
+                        submittedNetworkName = submittedNetworkName,
+                        submittedProviderKey = submittedProviderKey,
+                        submittedIdentitySource = submittedIdentitySource,
+                        fallbackNetworkName = networkName
                     )
-                    if (confirmedSsid.isNotBlank()) {
-                        LastCardByProviderStore.saveSuccessfulCard(
-                            context = context.applicationContext,
-                            ssid = confirmedSsid,
-                            cardCode = confirmedCode
-                        )
-                    }
+                    val confirmedSsid = saveOutcome?.ssid?.ifBlank { submittedNetworkName }
+                        ?: submittedNetworkName
                     CardDispatchCoordinator.markPortalLoginSuccess(
                         context = context.applicationContext,
                         code = confirmedCode,
@@ -373,16 +420,19 @@ private fun PortalBrowserScreen(
             if (filled) {
                 pendingInjectionCode = null
                 lastSubmittedCode = code
-                submittedCardCode = code
-                submittedNetworkName = LastCardByProviderStore.resolveBestNetworkSsid(
-                    context.applicationContext,
-                    LastCardByProviderStore.resolveCurrentWifiSsid(context.applicationContext),
-                    CardDispatchCoordinator.detectedNetworkName.value,
-                    networkName
-                )
                 savedSuccessForCurrentSubmission = false
                 portalErrorDetected = false
                 if (submitted) {
+                    val identity = LastCardByProviderStore.resolveLastCardIdentity(
+                        context = context.applicationContext,
+                        networkName,
+                        allowDetectedCoordinatorFallback = true,
+                        allowAttemptCandidatesWhenDisconnected = true
+                    )
+                    submittedCardCode = code
+                    submittedNetworkName = identity.ssid
+                    submittedProviderKey = identity.providerKey
+                    submittedIdentitySource = identity.source
                     hasSubmittedCode = true
                     statusBannerText = "تم إدخال الكود ($code) والضغط على زر الدخول..."
                     coroutineScope.launch {
@@ -394,6 +444,11 @@ private fun PortalBrowserScreen(
                         }
                     }
                 } else {
+                    submittedCardCode = null
+                    submittedNetworkName = ""
+                    submittedProviderKey = ""
+                    submittedIdentitySource = LastCardIdentitySource.NONE
+                    hasSubmittedCode = false
                     statusBannerText = "تم تعبئة الكود ($code) — اضغط دخول من الصفحة"
                 }
             } else if (!isPageLoading && injectionAttempts >= 3) {
