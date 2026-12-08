@@ -3,10 +3,13 @@ package com.example
 import android.app.Application
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.content.Context
 import com.example.data.local.AppDatabase
 import com.example.data.local.CardHistoryRepository
 import com.example.data.local.SettingsDataStore
 import com.example.service.PortalNetworkMonitor
+import com.example.session.NetworkSessionRepository
+import com.example.session.diagnostics.NetworkSessionShadowDiagnosticStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -23,6 +26,12 @@ class KartiApplication : Application() {
         CardHistoryRepository(database.cardHistoryDao())
     }
     val settingsDataStore: SettingsDataStore by lazy { SettingsDataStore(this) }
+    val networkSessionRepository: NetworkSessionRepository by lazy {
+        NetworkSessionRepository()
+    }
+    val shadowDiagnosticStore: NetworkSessionShadowDiagnosticStore by lazy {
+        NetworkSessionShadowDiagnosticStore.create(applicationContext = this)
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -88,5 +97,10 @@ class KartiApplication : Application() {
         const val CHANNEL_SCANNER = "karti_scanner_channel"
         const val CHANNEL_PORTAL_ALERT = "karti_portal_alert_channel"
         const val CHANNEL_BRIDGE = "karti_super_bridge_channel"
+
+        fun fromOrNull(context: Context?): KartiApplication? {
+            return (context?.applicationContext as? KartiApplication)
+                ?: (context as? KartiApplication)
+        }
     }
 }

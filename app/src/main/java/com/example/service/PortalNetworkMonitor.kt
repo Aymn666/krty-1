@@ -130,6 +130,10 @@ object PortalNetworkMonitor {
 
             val callback = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 object : ConnectivityManager.NetworkCallback(FLAG_INCLUDE_LOCATION_INFO) {
+                    override fun onAvailable(network: Network) {
+                        handleWifiAvailableShadow(appContext, network)
+                    }
+
                     override fun onCapabilitiesChanged(
                         network: Network,
                         networkCapabilities: NetworkCapabilities
@@ -144,10 +148,15 @@ object PortalNetworkMonitor {
                             lastPortalNetworkId = -1L
                             clearUserDismissalLock()
                         }
+                        NetworkSessionShadowBridge.onNetworkLost(appContext, network)
                     }
                 }
             } else {
                 object : ConnectivityManager.NetworkCallback() {
+                    override fun onAvailable(network: Network) {
+                        handleWifiAvailableShadow(appContext, network)
+                    }
+
                     override fun onCapabilitiesChanged(
                         network: Network,
                         networkCapabilities: NetworkCapabilities
@@ -162,6 +171,7 @@ object PortalNetworkMonitor {
                             lastPortalNetworkId = -1L
                             clearUserDismissalLock()
                         }
+                        NetworkSessionShadowBridge.onNetworkLost(appContext, network)
                     }
                 }
             }
@@ -186,6 +196,21 @@ object PortalNetworkMonitor {
         }
     }
 
+    private fun handleWifiAvailableShadow(
+        appContext: Context,
+        network: Network
+    ) {
+        val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        val caps = runCatching { cm?.getNetworkCapabilities(network) }.getOrNull()
+        val linkProperties = runCatching { cm?.getLinkProperties(network) }.getOrNull()
+        NetworkSessionShadowBridge.onNetworkAvailable(
+            context = appContext,
+            network = network,
+            caps = caps,
+            linkProperties = linkProperties
+        )
+    }
+
     private fun handleWifiCapabilitiesOnBackground(
         appContext: Context,
         network: Network,
@@ -193,43 +218,54 @@ object PortalNetworkMonitor {
     ) {
         if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) return
 
-        val isCaptivePortal = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL)
-        val isValidated = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
-        if (!isCaptivePortal || isValidated) {
-            if (isValidated && lastPortalNetworkId == network.networkHandle) {
-                lastPortalNetworkId = -1L
+        try {
+            val isCaptivePortal = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL)
+            val isValidated = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+            if (!isCaptivePortal || isValidated) {
+                if (isValidated && lastPortalNetworkId == network.networkHandle) {
+                    lastPortalNetworkId = -1L
+                }
+                return
             }
-            return
-        }
 
-        if (CardDispatchCoordinator.silentLoginState.value is SilentLoginState.Success) {
-            return
-        }
-
-        val passiveSsid = extractPassiveSsid(caps)
-        if (passiveSsid.isNotBlank()) {
-            CardDispatchCoordinator.updateDetectedNetwork(appContext, passiveSsid)
-        }
-
-        val now = System.currentTimeMillis()
-        val netHandle = network.networkHandle
-        val isSameOrUnsetPortalNetwork =
-            (lastPortalNetworkId == netHandle) ||
-            (lastPortalNetworkId == -1L) ||
-            (dismissedNetworkHandle == netHandle)
-        if (isSameOrUnsetPortalNetwork && (now - userDismissedTimestampMs) < USER_DISMISS_COOLDOWN_MS) {
-            if (BuildConfig.DEBUG) {
-                Log.d(TAG_CLOSE, "BUBBLE_CLOSE dismissed_by_user")
+            if (CardDispatchCoordinator.silentLoginState.value is SilentLoginState.Success) {
+                return
             }
-            return
-        }
-        lastPortalNetworkId = netHandle
 
-        triggerBubbleImmediately(
-            context = appContext,
-            networkName = passiveSsid,
-            bypassUserDismissCooldown = !isSameOrUnsetPortalNetwork
-        )
+            val passiveSsid = extractPassiveSsid(caps)
+            if (passiveSsid.isNotBlank()) {
+                CardDispatchCoordinator.updateDetectedNetwork(appContext, passiveSsid)
+            }
+
+            val now = System.currentTimeMillis()
+            val netHandle = network.networkHandle
+            val isSameOrUnsetPortalNetwork =
+                (lastPortalNetworkId == netHandle) ||
+                (lastPortalNetworkId == -1L) ||
+                (dismissedNetworkHandle == netHandle)
+            if (isSameOrUnsetPortalNetwork && (now - userDismissedTimestampMs) < USER_DISMISS_COOLDOWN_MS) {
+                if (BuildConfig.DEBUG) {
+                    Log.d(TAG_CLOSE, "BUBBLE_CLOSE dismissed_by_user")
+                }
+                return
+            }
+            lastPortalNetworkId = netHandle
+
+            triggerBubbleImmediately(
+                context = appContext,
+                networkName = passiveSsid,
+                bypassUserDismissCooldown = !isSameOrUnsetPortalNetwork
+            )
+        } finally {
+            val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            val linkProperties = runCatching { cm?.getLinkProperties(network) }.getOrNull()
+            NetworkSessionShadowBridge.onNetworkCapabilitiesChanged(
+                context = appContext,
+                network = network,
+                caps = caps,
+                linkProperties = linkProperties
+            )
+        }
     }
 
     fun triggerBubbleFromNotification(

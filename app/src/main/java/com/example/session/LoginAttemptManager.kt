@@ -1,0 +1,332 @@
+package com.example.session
+
+import com.example.session.diagnostics.LoginDiagnosticStore
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import java.util.UUID
+
+/**
+ * Thread-safe, standalone manager coordinating the state machine of portal login attempts.
+ *
+ * All transitions are scoped by [LoginAttempt.attemptId] so stale callbacks from a superseded
+ * or cancelled attempt cannot mutate a newer attempt.
+ * Concurrent [startAttempt] calls default to [ActiveAttemptPolicy.REJECT_NEW].
+ */
+class LoginAttemptManager(
+    private val timeProvider: () -> Long = { System.currentTimeMillis() },
+    private val attemptIdGenerator: () -> String = { UUID.randomUUID().toString() },
+    private val providerKeyResolver: (String?) -> String = NetworkIdentityNormalizer::providerKey,
+    private val cardMasker: (String) -> String = CardCodeRedactor::mask,
+    val diagnosticStore: LoginDiagnosticStore = LoginDiagnosticStore(
+        timeProvider = timeProvider,
+        cardMasker = cardMasker
+    ),
+    private val maxHistorySize: Int = DEFAULT_MAX_HISTORY_SIZE
+) {
+    init {
+        require(maxHistorySize > 0) { "maxHistorySize must be > 0" }
+    }
+
+    private val lock = Any()
+    private val _currentAttempt = MutableStateFlow<LoginAttempt?>(null)
+    val currentAttempt: StateFlow<LoginAttempt?> = _currentAttempt.asStateFlow()
+
+    private val _attemptHistory = MutableStateFlow<List<LoginAttempt>>(emptyList())
+    val attemptHistory: StateFlow<List<LoginAttempt>> = _attemptHistory.asStateFlow()
+
+    fun startAttempt(
+        session: NetworkSession,
+        cardCode: String,
+        mode: LoginMode,
+        portalHost: String? = session.gatewayHost,
+        cardId: Long? = null,
+        policy: ActiveAttemptPolicy = ActiveAttemptPolicy.REJECT_NEW
+    ): StartAttemptResult {
+        val safeCardCode = SensitiveCardCode.from(cardCode)
+
+        synchronized(lock) {
+            val now = timeProvider()
+            val active = _currentAttempt.value
+            if (active != null && active.isActive) {
+                when (policy) {
+                    ActiveAttemptPolicy.REJECT_NEW -> {
+                        return StartAttemptResult.Rejected(
+                            activeAttemptId = active.attemptId,
+                            reason = StartAttemptRejectionReason.ACTIVE_ATTEMPT_EXISTS
+                        )
+                    }
+
+                    ActiveAttemptPolicy.CANCEL_CURRENT_AND_START_NEW -> {
+                        finalizeCancelledLocked(active, now)
+                    }
+                }
+            }
+
+            val resolvedProviderKey = session.providerKey.ifBlank {
+                providerKeyResolver(session.ssid)
+            }
+            val newAttempt = LoginAttempt(
+                attemptId = attemptIdGenerator(),
+                sessionId = session.sessionId,
+                cardCode = safeCardCode,
+                cardId = cardId,
+                ssid = session.ssid,
+                providerKey = resolvedProviderKey,
+                portalHost = portalHost?.trim()?.takeIf { it.isNotBlank() },
+                mode = mode,
+                startedAt = now,
+                state = LoginAttemptState.PREPARING
+            )
+            _currentAttempt.value = newAttempt
+            return StartAttemptResult.Started(newAttempt)
+        }
+    }
+
+    fun markLoadingPortal(
+        attemptId: String,
+        portalHost: String? = null
+    ): Boolean = synchronized(lock) {
+        val current = _currentAttempt.value ?: return false
+        if (current.attemptId != attemptId) return false
+        if (!current.state.canTransitionTo(LoginAttemptState.LOADING_PORTAL)) return false
+
+        _currentAttempt.value = current.copy(
+            state = LoginAttemptState.LOADING_PORTAL,
+            portalHost = portalHost?.trim()?.takeIf { it.isNotBlank() } ?: current.portalHost
+        )
+        return true
+    }
+
+    fun markFormDetected(
+        attemptId: String,
+        formDetected: Boolean = true,
+        codeFilled: Boolean = false
+    ): Boolean = synchronized(lock) {
+        val current = _currentAttempt.value ?: return false
+        if (current.attemptId != attemptId) return false
+        if (!current.state.canTransitionTo(LoginAttemptState.FORM_DETECTED)) return false
+
+        _currentAttempt.value = current.copy(
+            state = LoginAttemptState.FORM_DETECTED,
+            formDetected = current.formDetected || formDetected,
+            codeFilled = current.codeFilled || codeFilled
+        )
+        return true
+    }
+
+    fun markSubmitting(
+        attemptId: String,
+        codeFilled: Boolean = true,
+        submitClicked: Boolean = true
+    ): Boolean = synchronized(lock) {
+        val current = _currentAttempt.value ?: return false
+        if (current.attemptId != attemptId) return false
+        if (!current.state.canTransitionTo(LoginAttemptState.SUBMITTING)) return false
+
+        val now = timeProvider()
+        _currentAttempt.value = current.copy(
+            state = LoginAttemptState.SUBMITTING,
+            submittedAt = current.submittedAt ?: now,
+            codeFilled = current.codeFilled || codeFilled,
+            submitClicked = current.submitClicked || submitClicked
+        )
+        return true
+    }
+
+    fun markVerifying(
+        attemptId: String,
+        movedAwayFromLogin: Boolean = false,
+        internetCheckPassed: Boolean? = null
+    ): Boolean = synchronized(lock) {
+        val current = _currentAttempt.value ?: return false
+        if (current.attemptId != attemptId) return false
+        if (!current.state.canTransitionTo(LoginAttemptState.VERIFYING)) return false
+
+        _currentAttempt.value = current.copy(
+            state = LoginAttemptState.VERIFYING,
+            movedAwayFromLogin = current.movedAwayFromLogin || movedAwayFromLogin,
+            internetCheckPassed = internetCheckPassed ?: current.internetCheckPassed
+        )
+        return true
+    }
+
+    fun markNeedsUserAction(
+        attemptId: String,
+        reason: LoginFailureReason = LoginFailureReason.UNKNOWN,
+        userMessage: String? = null
+    ): Boolean = synchronized(lock) {
+        val current = _currentAttempt.value ?: return false
+        if (current.attemptId != attemptId) return false
+        if (!current.state.canTransitionTo(LoginAttemptState.NEEDS_USER_ACTION)) return false
+
+        val resolvedMessage = userMessage?.trim()?.takeIf { it.isNotBlank() }
+            ?.let { current.cardCode.redactIn(it, cardMasker) }
+            ?: PortalErrorClassifier.defaultMessageFor(reason)
+
+        _currentAttempt.value = current.copy(
+            state = LoginAttemptState.NEEDS_USER_ACTION,
+            failureReason = reason,
+            result = LoginResult.NeedsUserAction(
+                reason = reason,
+                userMessage = resolvedMessage
+            )
+        )
+        return true
+    }
+
+    fun completeSuccess(
+        attemptId: String,
+        evidences: Set<LoginVerificationEvidence>,
+        balanceText: String? = null,
+        timeLeftText: String? = null,
+        statusDetails: String? = null,
+        portalHost: String? = null,
+        internetCheckPassed: Boolean? = null
+    ): Boolean = synchronized(lock) {
+        if (evidences.isEmpty()) return false
+        val current = _currentAttempt.value ?: return false
+        if (current.attemptId != attemptId) return false
+        if (!current.state.canTransitionTo(LoginAttemptState.SUCCESS)) return false
+
+        val now = timeProvider()
+        val resolvedHost = portalHost?.trim()?.takeIf { it.isNotBlank() } ?: current.portalHost
+        val resolvedMovedAway = current.movedAwayFromLogin ||
+            LoginVerificationEvidence.STATUS_URL_REDIRECT in evidences ||
+            LoginVerificationEvidence.STATUS_PAGE_DOM in evidences
+        val resolvedInternetOk = internetCheckPassed ?: if (
+            LoginVerificationEvidence.REAL_INTERNET_CONFIRMED in evidences
+        ) {
+            true
+        } else {
+            current.internetCheckPassed
+        }
+
+        val result = LoginResult.Success(
+            maskedCardCode = current.maskedCardCode,
+            ssid = current.ssid,
+            providerKey = current.providerKey,
+            portalHost = resolvedHost,
+            balanceText = balanceText?.trim()?.takeIf { it.isNotBlank() }
+                ?.let { current.cardCode.redactIn(it, cardMasker) },
+            timeLeftText = timeLeftText?.trim()?.takeIf { it.isNotBlank() }
+                ?.let { current.cardCode.redactIn(it, cardMasker) },
+            statusDetails = statusDetails?.trim()?.takeIf { it.isNotBlank() }
+                ?.let { current.cardCode.redactIn(it, cardMasker) },
+            evidences = evidences
+        )
+
+        val completed = current.copy(
+            portalHost = resolvedHost,
+            finishedAt = now,
+            state = LoginAttemptState.SUCCESS,
+            result = result,
+            failureReason = null,
+            balanceText = result.balanceText ?: current.balanceText,
+            timeLeftText = result.timeLeftText ?: current.timeLeftText,
+            movedAwayFromLogin = resolvedMovedAway,
+            internetCheckPassed = resolvedInternetOk,
+            evidences = evidences
+        )
+        _currentAttempt.value = completed
+        recordTerminalAttemptLocked(completed)
+        return true
+    }
+
+    fun completeFailure(
+        attemptId: String,
+        reason: LoginFailureReason = LoginFailureReason.UNKNOWN,
+        rawPortalMessage: String? = null,
+        userMessage: String? = null,
+        internetCheckPassed: Boolean? = null
+    ): Boolean = synchronized(lock) {
+        val current = _currentAttempt.value ?: return false
+        if (current.attemptId != attemptId) return false
+        if (!current.state.canTransitionTo(LoginAttemptState.FAILURE)) return false
+
+        val now = timeProvider()
+        val classified = PortalErrorClassifier.classifyFailure(
+            explicitReason = reason,
+            rawPortalMessage = rawPortalMessage,
+            cardCodeToRedact = current.cardCode,
+            cardMasker = cardMasker
+        )
+        val resolvedMessage = userMessage?.trim()?.takeIf { it.isNotBlank() }
+            ?.let { current.cardCode.redactIn(it, cardMasker) }
+            ?: classified.userMessage
+        val sanitizedRaw = classified.sanitizedRawMessage.takeIf { it.isNotBlank() }
+
+        val result = LoginResult.Failure(
+            reason = classified.reason,
+            userMessage = resolvedMessage,
+            rawPortalMessage = sanitizedRaw,
+            failedAtState = current.state
+        )
+        val completed = current.copy(
+            finishedAt = now,
+            state = LoginAttemptState.FAILURE,
+            result = result,
+            failureReason = classified.reason,
+            internetCheckPassed = internetCheckPassed ?: current.internetCheckPassed
+        )
+        _currentAttempt.value = completed
+        recordTerminalAttemptLocked(completed, resolvedMessage)
+        return true
+    }
+
+    fun cancelAttempt(attemptId: String? = null): Boolean = synchronized(lock) {
+        val current = _currentAttempt.value ?: return false
+        if (attemptId != null && current.attemptId != attemptId) return false
+        if (!current.state.canTransitionTo(LoginAttemptState.CANCELLED)) return false
+
+        finalizeCancelledLocked(current, timeProvider())
+        return true
+    }
+
+    fun clearCurrent() {
+        synchronized(lock) {
+            val current = _currentAttempt.value
+            if (current != null && current.isActive) {
+                finalizeCancelledLocked(current, timeProvider())
+            }
+            _currentAttempt.value = null
+        }
+    }
+
+    fun reset() {
+        synchronized(lock) {
+            _currentAttempt.value = null
+            _attemptHistory.value = emptyList()
+            diagnosticStore.clear()
+        }
+    }
+
+    private fun finalizeCancelledLocked(active: LoginAttempt, now: Long) {
+        val cancelled = active.copy(
+            finishedAt = now,
+            state = LoginAttemptState.CANCELLED,
+            result = LoginResult.Cancelled,
+            failureReason = LoginFailureReason.USER_CANCELLED
+        )
+        _currentAttempt.value = cancelled
+        recordTerminalAttemptLocked(
+            completed = cancelled,
+            userMessage = PortalErrorClassifier.defaultMessageFor(LoginFailureReason.USER_CANCELLED)
+        )
+    }
+
+    private fun recordTerminalAttemptLocked(
+        completed: LoginAttempt,
+        userMessage: String? = null
+    ) {
+        val updatedHistory = (_attemptHistory.value + completed).let { list ->
+            if (list.size > maxHistorySize) list.takeLast(maxHistorySize) else list
+        }
+        _attemptHistory.value = updatedHistory
+        diagnosticStore.record(completed, userMessage)
+    }
+
+    companion object {
+        const val DEFAULT_MAX_HISTORY_SIZE: Int = 25
+    }
+}

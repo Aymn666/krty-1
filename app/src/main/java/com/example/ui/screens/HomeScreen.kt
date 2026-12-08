@@ -84,6 +84,7 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.BuildConfig
 import com.example.bridge.BridgeFormatters
 import com.example.bridge.BridgeTrafficRegistry
 import com.example.data.local.KartiSettings
@@ -115,6 +116,7 @@ import com.example.ui.theme.SoftEmeraldStart
 import com.example.ui.theme.TextMuted
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
+import com.example.utils.AppVersionFormatter
 import com.example.utils.QrBeamCodec
 import kotlinx.coroutines.delay
 import java.text.SimpleDateFormat
@@ -383,12 +385,16 @@ fun HomeScreen(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(2.dp)
                 ) {
+                    val appVersionLabel = remember {
+                        AppVersionFormatter.formattedAppVersionLabel(BuildConfig.VERSION_NAME)
+                    }
                     Text(
-                        text = "الإصدار: v1.0.0",
+                        text = appVersionLabel,
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Normal,
                         color = TextMuted,
-                        textAlign = TextAlign.Center
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.testTag("home_app_version")
                     )
                     Text(
                         text = "المطور: قميشي فخم",

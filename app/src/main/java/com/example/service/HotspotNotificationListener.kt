@@ -107,6 +107,11 @@ class HotspotNotificationListener : NotificationListenerService() {
         if (detectedNetwork.isNotBlank()) {
             CardDispatchCoordinator.updateDetectedNetwork(this, detectedNetwork)
         }
+
+        NetworkSessionShadowBridge.onPortalNotification(
+            context = this,
+            rawNotificationNetworkName = detectedNetwork
+        )
     }
 
     @SuppressLint("MissingPermission")

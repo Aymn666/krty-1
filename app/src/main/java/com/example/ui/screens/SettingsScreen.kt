@@ -42,6 +42,7 @@ import androidx.compose.material.icons.filled.Email
 import androidx.compose.material.icons.filled.FlashOn
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Memory
+import androidx.compose.material.icons.filled.NetworkCheck
 import androidx.compose.material.icons.filled.Phone
 import androidx.compose.material.icons.filled.TouchApp
 import androidx.compose.material.icons.filled.Vibration
@@ -107,10 +108,21 @@ fun SettingsScreen(
 ) {
     val context = LocalContext.current
     var showDeveloperDialog by remember { mutableStateOf(false) }
+    var showNetworkDiagnosticsDialog by remember { mutableStateOf(false) }
 
     if (showDeveloperDialog) {
         DeveloperInfoDialog(
-            onDismiss = { showDeveloperDialog = false }
+            onDismiss = { showDeveloperDialog = false },
+            onOpenNetworkDiagnostics = {
+                showDeveloperDialog = false
+                showNetworkDiagnosticsDialog = true
+            }
+        )
+    }
+
+    if (showNetworkDiagnosticsDialog) {
+        NetworkSessionDiagnosticsDialog(
+            onDismiss = { showNetworkDiagnosticsDialog = false }
         )
     }
 
@@ -408,7 +420,8 @@ fun SettingsScreen(
 
 @Composable
 private fun DeveloperInfoDialog(
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    onOpenNetworkDiagnostics: () -> Unit
 ) {
     val context = LocalContext.current
 
@@ -573,6 +586,59 @@ private fun DeveloperInfoDialog(
                     },
                     onCopy = { copyDeveloperInfo(context, "@komishi_fakhm") }
                 )
+
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(16.dp))
+                        .border(1.dp, EmeraldPrimary.copy(alpha = 0.45f), RoundedCornerShape(16.dp))
+                        .clickable(onClick = onOpenNetworkDiagnostics)
+                        .testTag("developer_network_diagnostics_button"),
+                    color = ElevatedNavyCard,
+                    shape = RoundedCornerShape(16.dp)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(40.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(EmeraldPrimary.copy(alpha = 0.16f)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.NetworkCheck,
+                                contentDescription = "تشخيص جلسة الشبكة",
+                                tint = EmeraldPrimary,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "تشخيص جلسة الشبكة",
+                                fontFamily = ReemKufiFontFamily,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 15.sp,
+                                color = Color.White
+                            )
+                            Text(
+                                text = "مراقبة Shadow Mode ونسخ أو مشاركة التقرير",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = CyanSecondary
+                            )
+                        }
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.KeyboardArrowLeft,
+                            contentDescription = "فتح تشخيص جلسة الشبكة",
+                            tint = EmeraldPrimary
+                        )
+                    }
+                }
 
                 Spacer(modifier = Modifier.height(2.dp))
 
