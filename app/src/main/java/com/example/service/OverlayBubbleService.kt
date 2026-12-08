@@ -10,6 +10,7 @@ import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.graphics.Color
 import android.graphics.PixelFormat
+import android.graphics.Rect
 import android.graphics.drawable.GradientDrawable
 import android.net.ConnectivityManager
 import android.net.Network
@@ -149,6 +150,15 @@ class OverlayBubbleService :
     private var wifiConnectivityCallback: ConnectivityManager.NetworkCallback? = null
     private var wifiBroadcastReceiver: BroadcastReceiver? = null
 
+    private enum class BubbleTouchTarget {
+        NONE,
+        CLOSE_BUTTON,
+        MAIN_BUBBLE
+    }
+
+    @Volatile
+    private var isDismissingByUser = false
+
     override fun onCreate() {
         savedStateRegistryController.performRestore(null)
         super.onCreate()
@@ -167,18 +177,30 @@ class OverlayBubbleService :
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         super.onStartCommand(intent, flags, startId)
         if (intent?.action == ACTION_STOP) {
-            stopBubbleImmediately()
+            if (BuildConfig.DEBUG) {
+                Log.d(TAG_BUBBLE, "BUBBLE_CLOSE clicked")
+            }
+            dismissBubbleByUser()
             return START_NOT_STICKY
         }
         val networkName = intent?.getStringExtra(EXTRA_NETWORK_NAME).orEmpty()
+        if (PortalNetworkMonitor.isUserDismissCooldownActive(networkName)) {
+            if (BuildConfig.DEBUG) {
+                Log.d(TAG_BUBBLE, "BUBBLE_CLOSE dismissed_by_user")
+            }
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        isDismissingByUser = false
         if (networkName.isNotBlank()) {
             CardDispatchCoordinator.updateDetectedNetwork(this, networkName)
         }
         refreshLiveWifiState()
         if (bubbleRoot == null && PermissionHelper.isOverlayGranted(this)) {
+            CardDispatchCoordinator.setBubbleRunning(true)
             setupBubbleWindow()
         }
-        return START_STICKY
+        return START_NOT_STICKY
     }
 
     private fun registerLiveWifiObserver() {
@@ -342,14 +364,21 @@ class OverlayBubbleService :
 
     @SuppressLint("ClickableViewAccessibility")
     private fun setupBubbleWindow() {
+        if (bubbleRoot != null) return
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
         val density = resources.displayMetrics.density
+        val wrapperSizePx = (96 * density).toInt()
         val bubbleSizePx = (60 * density).toInt()
-        val closeSizePx = (26 * density).toInt()
-        val wrapperSizePx = (72 * density).toInt()
+        val closeTouchSizePx = (48 * density).toInt()
+        val closeVisualSizePx = (28 * density).toInt()
+        val bubbleMarginStartPx = (12 * density).toInt()
+        val bubbleMarginBottomPx = (10 * density).toInt()
         val screenWidth = resources.displayMetrics.widthPixels
 
-        val root = FrameLayout(this)
+        // Root container intercepts all pointer gestures so hit-testing always evaluates ❌ before main bubble.
+        val root = object : FrameLayout(this) {
+            override fun onInterceptTouchEvent(ev: MotionEvent?): Boolean = true
+        }
 
         val circleBg = GradientDrawable(
             GradientDrawable.Orientation.TL_BR,
@@ -362,6 +391,8 @@ class OverlayBubbleService :
         val innerCircle = FrameLayout(this).apply {
             background = circleBg
             elevation = 10f * density
+            tag = "bubble_main_button"
+            contentDescription = "الأيقونة العائمة لكرتي"
         }
 
         val cameraIcon = ImageView(this).apply {
@@ -380,10 +411,18 @@ class OverlayBubbleService :
 
         val bubbleParams = FrameLayout.LayoutParams(bubbleSizePx, bubbleSizePx).apply {
             gravity = Gravity.BOTTOM or Gravity.START
+            marginStart = bubbleMarginStartPx
+            bottomMargin = bubbleMarginBottomPx
         }
         root.addView(innerCircle, bubbleParams)
 
-        // Dismiss badge on top-end corner
+        // Independent 48dp x 48dp close touch container completely inside the 96dp root window
+        val closeTouchTarget = FrameLayout(this).apply {
+            elevation = 18f * density
+            tag = "bubble_close_button"
+            contentDescription = "إغلاق الأيقونة العائمة"
+        }
+
         val closeBadge = ImageView(this).apply {
             setImageResource(android.R.drawable.ic_menu_close_clear_cancel)
             setColorFilter(Color.WHITE)
@@ -392,16 +431,19 @@ class OverlayBubbleService :
                 setColor(Color.parseColor("#D32F2F"))
                 setStroke((1.5f * density).toInt(), Color.parseColor("#07111E"))
             }
-            val p = (4 * density).toInt()
+            val p = (6 * density).toInt()
             setPadding(p, p, p, p)
-            isClickable = true
-            isFocusable = true
-            setOnClickListener { stopBubbleImmediately() }
         }
-        val closeParams = FrameLayout.LayoutParams(closeSizePx, closeSizePx).apply {
+        closeTouchTarget.addView(
+            closeBadge,
+            FrameLayout.LayoutParams(closeVisualSizePx, closeVisualSizePx).apply {
+                gravity = Gravity.CENTER
+            }
+        )
+        val closeParams = FrameLayout.LayoutParams(closeTouchSizePx, closeTouchSizePx).apply {
             gravity = Gravity.TOP or Gravity.END
         }
-        root.addView(closeBadge, closeParams)
+        root.addView(closeTouchTarget, closeParams)
 
         val params = WindowManager.LayoutParams(
             wrapperSizePx,
@@ -411,57 +453,145 @@ class OverlayBubbleService :
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = screenWidth - wrapperSizePx - (12 * density).toInt()
+            x = (screenWidth - wrapperSizePx - (8 * density).toInt()).coerceAtLeast(0)
             y = (resources.displayMetrics.heightPixels * 0.42f).toInt()
         }
 
         val touchSlop = ViewConfiguration.get(this).scaledTouchSlop
+        val closeReleaseSlopPx = (8 * density).toInt()
+        val closeRect = Rect()
+        val bubbleRect = Rect()
+        var touchTarget = BubbleTouchTarget.NONE
         var initialX = 0
         var initialY = 0
         var initialTouchX = 0f
         var initialTouchY = 0f
         var isDragging = false
 
-        innerCircle.setOnTouchListener { _, event ->
-            when (event.action) {
+        fun isInsideCloseTarget(x: Float, y: Float, extraSlopPx: Int = 0): Boolean {
+            closeTouchTarget.getHitRect(closeRect)
+            if (closeRect.isEmpty) return false
+            return x >= (closeRect.left - extraSlopPx) &&
+                x <= (closeRect.right + extraSlopPx) &&
+                y >= (closeRect.top - extraSlopPx) &&
+                y <= (closeRect.bottom + extraSlopPx)
+        }
+
+        fun isInsideMainBubble(x: Float, y: Float): Boolean {
+            innerCircle.getHitRect(bubbleRect)
+            if (bubbleRect.isEmpty) return false
+            return bubbleRect.contains(x.toInt(), y.toInt())
+        }
+
+        root.setOnTouchListener { _, event ->
+            if (isDismissingByUser) return@setOnTouchListener true
+            when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
+                    isDragging = false
                     initialX = params.x
                     initialY = params.y
                     initialTouchX = event.rawX
                     initialTouchY = event.rawY
-                    isDragging = false
-                    true
-                }
-                MotionEvent.ACTION_MOVE -> {
-                    val dx = (event.rawX - initialTouchX).toInt()
-                    val dy = (event.rawY - initialTouchY).toInt()
-                    if (abs(dx) > touchSlop || abs(dy) > touchSlop) {
-                        isDragging = true
-                    }
-                    if (isDragging) {
-                        params.x = (initialX + dx).coerceIn(0, screenWidth - wrapperSizePx)
-                        params.y = (initialY + dy).coerceIn(
-                            (24 * density).toInt(),
-                            resources.displayMetrics.heightPixels - wrapperSizePx - (48 * density).toInt()
-                        )
-                        runCatching { windowManager?.updateViewLayout(root, params) }
-                    }
-                    true
-                }
-                MotionEvent.ACTION_UP -> {
-                    if (!isDragging) {
-                        onBubbleTapped()
-                    } else {
-                        val center = params.x + wrapperSizePx / 2
-                        params.x = if (center < screenWidth / 2) {
-                            (8 * density).toInt()
-                        } else {
-                            screenWidth - wrapperSizePx - (8 * density).toInt()
+
+                    when {
+                        isInsideCloseTarget(event.x, event.y) -> {
+                            touchTarget = BubbleTouchTarget.CLOSE_BUTTON
+                            closeBadge.animate().scaleX(0.9f).scaleY(0.9f).setDuration(60).start()
+                            true
                         }
-                        runCatching { windowManager?.updateViewLayout(root, params) }
+                        isInsideMainBubble(event.x, event.y) -> {
+                            touchTarget = BubbleTouchTarget.MAIN_BUBBLE
+                            innerCircle.animate().scaleX(0.94f).scaleY(0.94f).setDuration(60).start()
+                            true
+                        }
+                        else -> {
+                            touchTarget = BubbleTouchTarget.NONE
+                            false
+                        }
                     }
-                    true
                 }
+
+                MotionEvent.ACTION_MOVE -> {
+                    when (touchTarget) {
+                        BubbleTouchTarget.CLOSE_BUTTON -> {
+                            // Never drag or open Quick Menu when touching the close button
+                            true
+                        }
+                        BubbleTouchTarget.MAIN_BUBBLE -> {
+                            val dx = (event.rawX - initialTouchX).toInt()
+                            val dy = (event.rawY - initialTouchY).toInt()
+                            if (!isDragging && (abs(dx) > touchSlop || abs(dy) > touchSlop)) {
+                                isDragging = true
+                                innerCircle.animate().scaleX(1f).scaleY(1f).setDuration(60).start()
+                            }
+                            if (isDragging) {
+                                val maxX = (screenWidth - wrapperSizePx).coerceAtLeast(0)
+                                val minY = (24 * density).toInt()
+                                val maxY = (resources.displayMetrics.heightPixels - wrapperSizePx - (48 * density).toInt())
+                                    .coerceAtLeast(minY)
+                                params.x = (initialX + dx).coerceIn(0, maxX)
+                                params.y = (initialY + dy).coerceIn(minY, maxY)
+                                runCatching { windowManager?.updateViewLayout(root, params) }
+                            }
+                            true
+                        }
+                        BubbleTouchTarget.NONE -> false
+                    }
+                }
+
+                MotionEvent.ACTION_UP -> {
+                    closeBadge.animate().scaleX(1f).scaleY(1f).setDuration(60).start()
+                    innerCircle.animate().scaleX(1f).scaleY(1f).setDuration(60).start()
+                    when (touchTarget) {
+                        BubbleTouchTarget.CLOSE_BUTTON -> {
+                            val liftedOnClose = isInsideCloseTarget(event.x, event.y, closeReleaseSlopPx)
+                            touchTarget = BubbleTouchTarget.NONE
+                            isDragging = false
+                            if (liftedOnClose) {
+                                if (BuildConfig.DEBUG) {
+                                    Log.d(TAG_BUBBLE, "BUBBLE_CLOSE clicked")
+                                }
+                                dismissBubbleByUser()
+                            }
+                            true
+                        }
+                        BubbleTouchTarget.MAIN_BUBBLE -> {
+                            val wasDragging = isDragging
+                            touchTarget = BubbleTouchTarget.NONE
+                            isDragging = false
+                            if (!wasDragging) {
+                                if (BuildConfig.DEBUG) {
+                                    Log.d(TAG_BUBBLE, "BUBBLE_CLICK open_menu")
+                                }
+                                onBubbleTapped()
+                            } else {
+                                val edgeMarginPx = (8 * density).toInt()
+                                val maxSnapX = (screenWidth - wrapperSizePx - edgeMarginPx).coerceAtLeast(edgeMarginPx)
+                                val center = params.x + wrapperSizePx / 2
+                                params.x = if (center < screenWidth / 2) {
+                                    edgeMarginPx.coerceAtMost(maxSnapX)
+                                } else {
+                                    maxSnapX
+                                }
+                                runCatching { windowManager?.updateViewLayout(root, params) }
+                            }
+                            true
+                        }
+                        BubbleTouchTarget.NONE -> {
+                            isDragging = false
+                            false
+                        }
+                    }
+                }
+
+                MotionEvent.ACTION_CANCEL -> {
+                    closeBadge.animate().scaleX(1f).scaleY(1f).setDuration(60).start()
+                    innerCircle.animate().scaleX(1f).scaleY(1f).setDuration(60).start()
+                    touchTarget = BubbleTouchTarget.NONE
+                    isDragging = false
+                    false
+                }
+
                 else -> false
             }
         }
@@ -597,7 +727,12 @@ class OverlayBubbleService :
                                     onScanCard = { launchScannerFromBubble() },
                                     onOpenLastCard = { card -> selectedCardState.value = card },
                                     onOptimizeSignal = { startSignalOptimizationFromBubble() },
-                                    onHideBubble = { stopBubbleImmediately() },
+                                    onHideBubble = {
+                                        if (BuildConfig.DEBUG) {
+                                            Log.d(TAG_BUBBLE, "BUBBLE_CLOSE clicked")
+                                        }
+                                        dismissBubbleByUser()
+                                    },
                                     onDismiss = { dismissQuickMenuOverlay() }
                                 )
                             } else {
@@ -736,11 +871,18 @@ class OverlayBubbleService :
 
     private fun dismissQuickMenuOverlay() {
         isQuickMenuVisible.value = false
-        quickMenuOverlayView?.let { view ->
-            runCatching { windowManager?.removeViewImmediate(view) }
-        }
+        val view = quickMenuOverlayView
         quickMenuOverlayView = null
         quickMenuOverlayParams = null
+        if (view != null) {
+            try {
+                if (view.isAttachedToWindow) {
+                    windowManager?.removeViewImmediate(view)
+                }
+            } catch (_: Throwable) {
+                // Ignore if window view was already detached
+            }
+        }
     }
 
     private fun startSignalOptimizationFromBubble() {
@@ -755,14 +897,37 @@ class OverlayBubbleService :
         runCatching { startActivity(intent) }
     }
 
-    private fun stopBubbleImmediately() {
-        PortalNetworkMonitor.markUserDismissedCurrentSession()
-        dismissQuickMenuOverlay()
-        bubbleRoot?.let { view ->
-            view.visibility = View.GONE
-            runCatching { windowManager?.removeViewImmediate(view) }
+    private fun dismissBubbleByUser() {
+        if (isDismissingByUser) return
+        isDismissingByUser = true
+
+        val currentNetwork = liveWifiSsid.value.ifBlank {
+            CardDispatchCoordinator.detectedNetworkName.value
         }
+        PortalNetworkMonitor.markUserDismissedCurrentSession(this, currentNetwork)
+        dismissQuickMenuOverlay()
+
+        val view = bubbleRoot
         bubbleRoot = null
+        layoutParams = null
+        if (view != null) {
+            view.visibility = View.GONE
+            try {
+                if (view.isAttachedToWindow) {
+                    windowManager?.removeViewImmediate(view)
+                }
+            } catch (_: Throwable) {
+                // Ignore if WindowManager already detached or removed this view
+            }
+        }
+
+        CardDispatchCoordinator.setBubbleRunning(false)
+        if (BuildConfig.DEBUG) {
+            Log.d(TAG_BUBBLE, "BUBBLE_CLOSE removed")
+        }
+        runCatching {
+            ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+        }
         stopSelf()
     }
 
@@ -770,10 +935,18 @@ class OverlayBubbleService :
         unregisterLiveWifiObserver()
         dismissQuickMenuOverlay()
         CardDispatchCoordinator.setBubbleRunning(false)
-        bubbleRoot?.let { view ->
-            runCatching { windowManager?.removeViewImmediate(view) }
-        }
+        val view = bubbleRoot
         bubbleRoot = null
+        layoutParams = null
+        if (view != null) {
+            try {
+                if (view.isAttachedToWindow) {
+                    windowManager?.removeViewImmediate(view)
+                }
+            } catch (_: Throwable) {
+                // Ignore if already removed
+            }
+        }
         store.clear()
         super.onDestroy()
     }
@@ -781,6 +954,7 @@ class OverlayBubbleService :
     companion object {
         const val ACTION_STOP = "com.example.action.STOP_BUBBLE"
         const val EXTRA_NETWORK_NAME = "extra_network_name"
+        private const val TAG_BUBBLE = "OverlayBubble"
         private const val NOTIFICATION_ID = 4001
     }
 }

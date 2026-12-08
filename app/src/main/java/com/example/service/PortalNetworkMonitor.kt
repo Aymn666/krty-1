@@ -10,7 +10,9 @@ import android.net.wifi.WifiInfo
 import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
+import android.util.Log
 import androidx.core.content.ContextCompat
+import com.example.BuildConfig
 import com.example.data.local.LastCardByProviderStore
 import com.example.utils.PermissionHelper
 import java.util.concurrent.atomic.AtomicBoolean
@@ -24,6 +26,7 @@ import java.util.concurrent.atomic.AtomicBoolean
  */
 object PortalNetworkMonitor {
 
+    private const val TAG_CLOSE = "OverlayBubbleClose"
     private const val FAST_PREFS_NAME = "karti_bubble_fast_prefs"
     private const val KEY_BUBBLE_ENABLED = "floating_bubble_enabled"
     private const val BURST_DEDUPE_MS = 900L
@@ -45,6 +48,12 @@ object PortalNetworkMonitor {
 
     @Volatile
     private var userDismissedTimestampMs: Long = 0L
+
+    @Volatile
+    private var dismissedNetworkName: String = ""
+
+    @Volatile
+    private var dismissedNetworkHandle: Long = -1L
 
     fun syncBubbleEnabled(context: Context, enabled: Boolean) {
         cachedBubbleEnabled = enabled
@@ -68,12 +77,43 @@ object PortalNetworkMonitor {
         return stored
     }
 
-    fun markUserDismissedCurrentSession() {
+    @JvmOverloads
+    fun markUserDismissedCurrentSession(
+        context: Context? = null,
+        networkName: String = ""
+    ) {
         userDismissedTimestampMs = System.currentTimeMillis()
+        dismissedNetworkName = LastCardByProviderStore.cleanRawSsid(networkName)
+        val activeHandle = context?.let { resolveCurrentWifiNetworkHandle(it) } ?: -1L
+        if (activeHandle != -1L) {
+            dismissedNetworkHandle = activeHandle
+            if (lastPortalNetworkId == -1L) {
+                lastPortalNetworkId = activeHandle
+            }
+        }
     }
 
     fun clearUserDismissalLock() {
         userDismissedTimestampMs = 0L
+        dismissedNetworkName = ""
+        dismissedNetworkHandle = -1L
+    }
+
+    fun isUserDismissCooldownActive(networkName: String = ""): Boolean {
+        val dismissedAt = userDismissedTimestampMs
+        if (dismissedAt <= 0L) return false
+        val elapsed = System.currentTimeMillis() - dismissedAt
+        if (elapsed >= USER_DISMISS_COOLDOWN_MS) return false
+
+        val incomingClean = LastCardByProviderStore.cleanRawSsid(networkName)
+        val dismissedClean = dismissedNetworkName
+        if (incomingClean.isNotBlank() &&
+            dismissedClean.isNotBlank() &&
+            !incomingClean.equals(dismissedClean, ignoreCase = true)
+        ) {
+            return false
+        }
+        return true
     }
 
     fun ensureStarted(context: Context) {
@@ -98,9 +138,11 @@ object PortalNetworkMonitor {
                     }
 
                     override fun onLost(network: Network) {
-                        if (lastPortalNetworkId == network.networkHandle) {
+                        if (lastPortalNetworkId == network.networkHandle ||
+                            dismissedNetworkHandle == network.networkHandle
+                        ) {
                             lastPortalNetworkId = -1L
-                            userDismissedTimestampMs = 0L
+                            clearUserDismissalLock()
                         }
                     }
                 }
@@ -114,9 +156,11 @@ object PortalNetworkMonitor {
                     }
 
                     override fun onLost(network: Network) {
-                        if (lastPortalNetworkId == network.networkHandle) {
+                        if (lastPortalNetworkId == network.networkHandle ||
+                            dismissedNetworkHandle == network.networkHandle
+                        ) {
                             lastPortalNetworkId = -1L
-                            userDismissedTimestampMs = 0L
+                            clearUserDismissalLock()
                         }
                     }
                 }
@@ -169,8 +213,14 @@ object PortalNetworkMonitor {
 
         val now = System.currentTimeMillis()
         val netHandle = network.networkHandle
-        val isSameNetwork = (lastPortalNetworkId == netHandle)
-        if (isSameNetwork && (now - userDismissedTimestampMs) < USER_DISMISS_COOLDOWN_MS) {
+        val isSameOrUnsetPortalNetwork =
+            (lastPortalNetworkId == netHandle) ||
+            (lastPortalNetworkId == -1L) ||
+            (dismissedNetworkHandle == netHandle)
+        if (isSameOrUnsetPortalNetwork && (now - userDismissedTimestampMs) < USER_DISMISS_COOLDOWN_MS) {
+            if (BuildConfig.DEBUG) {
+                Log.d(TAG_CLOSE, "BUBBLE_CLOSE dismissed_by_user")
+            }
             return
         }
         lastPortalNetworkId = netHandle
@@ -178,7 +228,7 @@ object PortalNetworkMonitor {
         triggerBubbleImmediately(
             context = appContext,
             networkName = passiveSsid,
-            bypassUserDismissCooldown = !isSameNetwork
+            bypassUserDismissCooldown = !isSameOrUnsetPortalNetwork
         )
     }
 
@@ -186,10 +236,16 @@ object PortalNetworkMonitor {
         context: Context,
         networkName: String
     ): Boolean {
+        if (isUserDismissCooldownActive(networkName)) {
+            if (BuildConfig.DEBUG) {
+                Log.d(TAG_CLOSE, "BUBBLE_CLOSE dismissed_by_user")
+            }
+            return false
+        }
         return triggerBubbleImmediately(
             context = context,
             networkName = networkName,
-            bypassUserDismissCooldown = true
+            bypassUserDismissCooldown = false
         )
     }
 
@@ -203,10 +259,13 @@ object PortalNetworkMonitor {
             return false
         }
 
-        val now = System.currentTimeMillis()
-        if (!bypassUserDismissCooldown && (now - userDismissedTimestampMs) < USER_DISMISS_COOLDOWN_MS) {
+        if (!bypassUserDismissCooldown && isUserDismissCooldownActive(networkName)) {
+            if (BuildConfig.DEBUG) {
+                Log.d(TAG_CLOSE, "BUBBLE_CLOSE dismissed_by_user")
+            }
             return false
         }
+        val now = System.currentTimeMillis()
         if ((now - lastTriggerTimeMs) < BURST_DEDUPE_MS && CardDispatchCoordinator.isBubbleRunning.value) {
             return true
         }
@@ -221,6 +280,17 @@ object PortalNetworkMonitor {
             ContextCompat.startForegroundService(appContext, intent)
             true
         }.getOrDefault(false)
+    }
+
+    private fun resolveCurrentWifiNetworkHandle(context: Context): Long {
+        val cm = context.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            ?: return -1L
+        return runCatching {
+            @Suppress("DEPRECATION")
+            cm.allNetworks.firstOrNull { net ->
+                cm.getNetworkCapabilities(net)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+            }?.networkHandle ?: -1L
+        }.getOrDefault(-1L)
     }
 
     private fun extractPassiveSsid(caps: NetworkCapabilities): String {
