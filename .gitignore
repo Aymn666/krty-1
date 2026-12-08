@@ -17,6 +17,4 @@ local.properties
 .env
 debug.keystore
 .build-outputs/
-*.jks
-!app/signing/karti-internal-release.jks
-
+my-upload-key.jks

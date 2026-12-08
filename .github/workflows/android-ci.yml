@@ -92,6 +92,16 @@ jobs:
           path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
 
+      - name: Build Internal Release APK
+        run: ./gradlew :app:assembleInternalRelease --no-daemon --stacktrace
+
+      - name: Upload Internal Release APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: karti-internal-release-apk
+          path: app/build/outputs/apk/internalRelease/app-internalRelease.apk
+          if-no-files-found: error
+
       - name: Build Signed Release APK (if secrets configured)
         id: build_release
         env:
