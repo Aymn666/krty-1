@@ -7,6 +7,13 @@ on:
     branches: [ main, master ]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
+concurrency:
+  group: android-ci-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   build:
     name: Build & Test Karti APK
@@ -92,18 +99,24 @@ jobs:
           path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
 
-      - name: Build Internal Release APK
-        run: ./gradlew :app:assembleInternalRelease --no-daemon --stacktrace
-
-      - name: Upload Internal Release APK Artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: karti-internal-release-apk
-          path: app/build/outputs/apk/internalRelease/app-internalRelease.apk
-          if-no-files-found: error
+      # Resolve the version that goes into the APK, the tag and the release name.
+      # VERSION_CODE is bumped here so that every published build installs over the
+      # previous one (Android refuses an update with the same or a lower versionCode).
+      - name: Resolve release version
+        id: version
+        if: github.event_name != 'pull_request'
+        run: |
+          ./gradlew bumpVersionCode --no-daemon -q
+          VC=$(sed -n 's/^VERSION_CODE=\(.*\)$/\1/p' version.properties | tr -d '[:space:]')
+          VN=$(sed -n 's/^VERSION_NAME=\(.*\)$/\1/p' version.properties | tr -d '[:space:]')
+          echo "code=$VC" >> "$GITHUB_OUTPUT"
+          echo "name=$VN" >> "$GITHUB_OUTPUT"
+          echo "tag=v${VN}-${VC}" >> "$GITHUB_OUTPUT"
+          echo "Releasing $VN (versionCode $VC)"
 
       - name: Build Signed Release APK (if secrets configured)
         id: build_release
+        if: github.event_name != 'pull_request'
         env:
           RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
           STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
@@ -113,10 +126,28 @@ jobs:
           if [ -n "$RELEASE_KEYSTORE_BASE64" ] && [ -n "$STORE_PASSWORD" ] && [ -n "$KEY_PASSWORD" ]; then
             echo "$RELEASE_KEYSTORE_BASE64" | base64 -d > "$KEYSTORE_PATH"
             ./gradlew assembleRelease --no-daemon --stacktrace
+            mkdir -p dist
+            APK=$(find app/build/outputs/apk/release -maxdepth 1 -name '*.apk' | head -n 1)
+            if [ -z "$APK" ]; then
+              echo "No release APK produced" >&2
+              exit 1
+            fi
+            cp "$APK" "dist/karti-${{ steps.version.outputs.name }}-${{ steps.version.outputs.code }}.apk"
+            (cd dist && sha256sum *.apk > SHA256SUMS.txt && cat SHA256SUMS.txt)
             echo "built=true" >> "$GITHUB_OUTPUT"
           else
             echo "Skipping release build (release signing secrets not configured)."
             echo "built=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Verify APK signature
+        if: steps.build_release.outputs.built == 'true'
+        run: |
+          APKSIGNER=$(ls "$ANDROID_HOME"/build-tools/*/apksigner 2>/dev/null | sort -V | tail -n 1)
+          if [ -n "$APKSIGNER" ]; then
+            "$APKSIGNER" verify --print-certs dist/*.apk
+          else
+            echo "apksigner not found, skipping verification"
           fi
 
       - name: Upload Release APK Artifact (if built)
@@ -124,5 +155,25 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: karti-release-apk
-          path: app/build/outputs/apk/release/app-release.apk
-          if-no-files-found: ignore
+          path: dist/
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: steps.build_release.outputs.built == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.version.outputs.tag }}
+          name: كرتي ${{ steps.version.outputs.name }} (build ${{ steps.version.outputs.code }})
+          body: |
+            إصدار موقّع من كرتي جاهز للتحميل والتثبيت فوق النسخة السابقة.
+
+            - الإصدار: ${{ steps.version.outputs.name }}
+            - رقم البناء: ${{ steps.version.outputs.code }}
+            - الملف: karti-${{ steps.version.outputs.name }}-${{ steps.version.outputs.code }}.apk
+            - الالتزام: ${{ github.sha }}
+
+            التثبيت: حمّل ملف APK من قسم Assets، ثم افتحه واسمح بالتثبيت من هذا المصدر.
+          files: |
+            dist/karti-${{ steps.version.outputs.name }}-${{ steps.version.outputs.code }}.apk
+            dist/SHA256SUMS.txt
+          fail_on_unmatched_files: true
