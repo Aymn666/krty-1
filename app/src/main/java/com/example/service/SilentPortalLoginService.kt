@@ -51,6 +51,7 @@ import androidx.savedstate.setViewTreeSavedStateRegistryOwner
 import com.example.KartiApplication
 import com.example.MainActivity
 import com.example.R
+import com.example.data.local.ProviderCardStore
 import com.example.ui.components.SilentLoginStatusPill
 import com.example.ui.theme.KartiTheme
 import com.example.utils.PermissionHelper
@@ -683,6 +684,10 @@ class SilentPortalLoginService :
             "✅ تم الاتصال بالشبكة بنجاح"
         }
 
+        val currentSsid = ProviderCardStore.resolveCurrentWifiSsid(this)
+            .ifBlank { CardDispatchCoordinator.detectedNetworkName.value }
+            .ifBlank { activeNetworkName }
+        ProviderCardStore.saveLastCardForSsid(this, currentSsid, activeCode)
         CardDispatchCoordinator.markPortalLoginSuccess(this, activeCode)
         CardDispatchCoordinator.updateSilentLoginState(
             SilentLoginState.Success(

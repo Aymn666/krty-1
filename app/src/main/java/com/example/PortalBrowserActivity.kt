@@ -102,6 +102,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.local.KartiSettings
+import com.example.data.local.ProviderCardStore
 import com.example.ocr.OcrAnalyzer
 import com.example.ocr.OcrScanState
 import com.example.service.CardDispatchCoordinator
@@ -310,6 +311,10 @@ private fun PortalBrowserScreen(
                 portalErrorDetected = false
                 statusBannerText = null
                 lastSubmittedCode?.let { code ->
+                    val currentSsid = ProviderCardStore.resolveCurrentWifiSsid(context)
+                        .ifBlank { CardDispatchCoordinator.detectedNetworkName.value }
+                        .ifBlank { networkName }
+                    ProviderCardStore.saveLastCardForSsid(context, currentSsid, code)
                     CardDispatchCoordinator.markPortalLoginSuccess(context, code)
                 }
                 // Stop floating bubble once connected to balance/status page

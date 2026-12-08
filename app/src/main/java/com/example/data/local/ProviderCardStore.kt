@@ -16,18 +16,19 @@ import java.util.Locale
 
 data class ProviderCardEntry(
     val code: String,
+    val ssid: String = "",
     val time: Long
 )
 
 /**
- * Persistent local storage for `lastCardByProvider`:
- * Maps normalized Wi-Fi provider keys (e.g. "FADHA", "AQAMAR", "SPIDER", "ATAQ", "STEP")
- * to the most recently used valid voucher `{ code, time }`.
+ * Synchronous + reactive SharedPreferences store (`karti_bubble_fast_prefs` -> `last_card_by_provider`)
+ * mapping unified provider keys (e.g. "FADHA", "AQAMAR", "SPIDER", "ATAQ", "STEP", "AL_HADATH")
+ * to `{ "code": "...", "ssid": "...", "time": ... }`.
  */
 object ProviderCardStore {
 
-    private const val PREFS_NAME = "karti_provider_cards_prefs"
-    private const val KEY_LAST_CARD_BY_PROVIDER = "lastCardByProvider"
+    const val PREFS_NAME = "karti_bubble_fast_prefs"
+    const val KEY_LAST_CARD_BY_PROVIDER = "last_card_by_provider"
     private const val UNKNOWN_SSID = "<unknown ssid>"
 
     private val lock = Any()
@@ -43,34 +44,59 @@ object ProviderCardStore {
     }
 
     fun getLastCardByProvider(context: Context): Map<String, ProviderCardEntry> {
-        ensureLoaded(context)
-        return _entriesFlow.value
+        synchronized(lock) {
+            return readMapFromPrefsLocked(context).also {
+                _entriesFlow.value = it
+                isInitialized = true
+            }
+        }
     }
 
-    fun getProviderKey(ssid: String): String {
-        var s = ssid
-            .trim()
-            .removeSurrounding("\"")
+    fun getProviderKey(ssid: String?): String {
+        val cleanedRaw = cleanRawSsid(ssid)
+        if (cleanedRaw.isBlank()) return ""
+
+        // Step 1: clean & compact the entire SSID before any splitting or matching
+        val compact = cleanedRaw
             .uppercase(Locale.ROOT)
-            .replace(Regex("^[#_]+"), "")
             .trim()
-        s = s.split('.', '_', '-', ' ').firstOrNull().orEmpty().trim()
-        if (s.contains("FADHA")) return "FADHA"
-        if (s.contains("AQAMAR")) return "AQAMAR"
-        if (s.contains("SPIDER")) return "SPIDER"
-        if (s.contains("ATAQ")) return "ATAQ"
-        if (s.contains("STEP") || s.contains("STPE")) return "STEP"
-        return s
+            .replace(Regex("[\\u200E\\u200F\\u202A-\\u202E\\u200B\\uFEFF]"), "")
+            .replace(Regex("[\\s.#_\\-]+"), "")
+
+        // Step 2: check provider brand keywords on the compacted string
+        return when {
+            compact.contains("FADHAA") || compact.contains("FADHA") -> "FADHA"
+            compact.contains("AQAMAR") || compact.contains("AGMAR") || compact.contains("AQMAR") -> "AQAMAR"
+            compact.contains("SPIDER") -> "SPIDER"
+            compact.contains("ATAQ") -> "ATAQ"
+            compact.contains("STEP") || compact.contains("STPE") -> "STEP"
+            compact.contains("ALHADATH") || compact.contains("HADATH") -> "AL_HADATH"
+            else -> compact
+                .replace("NET", "")
+                .replace("WIFI", "")
+                .replace(Regex("(2G|4G|5G)$"), "")
+                .replace(Regex("\\d+$"), "")
+                .ifBlank { cleanedRaw.uppercase(Locale.ROOT).trim() }
+        }
     }
 
     fun maskCardCode(code: String): String {
         val clean = code.trim()
-        return when {
-            clean.length > 6 -> "${clean.take(4)}••${clean.takeLast(2)}"
-            clean.length == 6 -> "${clean.take(2)}••${clean.takeLast(2)}"
-            clean.length >= 3 -> "${clean.take(1)}••${clean.takeLast(1)}"
-            else -> "••"
+        return if (clean.length >= 6) {
+            "${clean.take(4)}••${clean.takeLast(2)}"
+        } else {
+            clean
         }
+    }
+
+    fun readLastCardForProvider(
+        context: Context,
+        providerKey: String
+    ): ProviderCardEntry? {
+        val cleanKey = providerKey.trim().uppercase(Locale.ROOT)
+        if (cleanKey.isBlank()) return null
+        val map = getLastCardByProvider(context)
+        return findMatchingCard(map, cleanKey)
     }
 
     fun findMatchingCard(
@@ -98,19 +124,46 @@ object ProviderCardStore {
         context: Context,
         providerKey: String,
         code: String,
+        ssid: String = "",
         time: Long = System.currentTimeMillis()
     ) {
         val cleanKey = providerKey.trim().uppercase(Locale.ROOT)
         val cleanCode = code.trim()
+        val cleanSsid = cleanRawSsid(ssid)
         if (cleanKey.isBlank() || cleanCode.isBlank()) return
 
         synchronized(lock) {
-            ensureLoadedLocked(context)
-            val updated = _entriesFlow.value.toMutableMap()
-            updated[cleanKey] = ProviderCardEntry(code = cleanCode, time = time)
+            val updated = readMapFromPrefsLocked(context).toMutableMap()
+            updated[cleanKey] = ProviderCardEntry(
+                code = cleanCode,
+                ssid = cleanSsid,
+                time = time
+            )
             persistLocked(context, updated)
             _entriesFlow.value = updated.toMap()
+            isInitialized = true
         }
+    }
+
+    fun saveLastCardForSsid(
+        context: Context,
+        ssid: String?,
+        code: String,
+        time: Long = System.currentTimeMillis()
+    ) {
+        val cleanCode = code.trim()
+        val cleanSsid = cleanRawSsid(ssid)
+        if (cleanCode.isBlank() || cleanSsid.isBlank()) return
+        val providerKey = getProviderKey(cleanSsid)
+        if (providerKey.isBlank()) return
+
+        saveCardForProvider(
+            context = context,
+            providerKey = providerKey,
+            code = cleanCode,
+            ssid = cleanSsid,
+            time = time
+        )
     }
 
     fun recordSuccessfulLogin(
@@ -123,15 +176,12 @@ object ProviderCardStore {
         if (cleanCode.isBlank()) return
 
         val liveSsid = resolveCurrentWifiSsid(context)
-        val effectiveNetwork = liveSsid.ifBlank { fallbackNetworkName.trim() }
+        val effectiveNetwork = liveSsid.ifBlank { cleanRawSsid(fallbackNetworkName) }
         if (effectiveNetwork.isBlank()) return
 
-        val providerKey = getProviderKey(effectiveNetwork)
-        if (providerKey.isBlank()) return
-
-        saveCardForProvider(
+        saveLastCardForSsid(
             context = context,
-            providerKey = providerKey,
+            ssid = effectiveNetwork,
             code = cleanCode,
             time = time
         )
@@ -180,8 +230,7 @@ object ProviderCardStore {
 
     fun cleanRawSsid(raw: String?): String {
         val cleaned = raw
-            ?.replace("\u200B", "")
-            ?.replace("\uFEFF", "")
+            ?.replace(Regex("[\\u200E\\u200F\\u202A-\\u202E\\u200B\\uFEFF]"), "")
             ?.trim()
             .orEmpty()
         if (cleaned.isBlank() || cleaned.equals(UNKNOWN_SSID, ignoreCase = true)) {
@@ -204,12 +253,13 @@ object ProviderCardStore {
     private fun ensureLoaded(context: Context) {
         if (isInitialized) return
         synchronized(lock) {
-            ensureLoadedLocked(context)
+            if (isInitialized) return
+            _entriesFlow.value = readMapFromPrefsLocked(context)
+            isInitialized = true
         }
     }
 
-    private fun ensureLoadedLocked(context: Context) {
-        if (isInitialized) return
+    private fun readMapFromPrefsLocked(context: Context): Map<String, ProviderCardEntry> {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val rawJson = prefs.getString(KEY_LAST_CARD_BY_PROVIDER, null).orEmpty()
         val parsed = LinkedHashMap<String, ProviderCardEntry>()
@@ -221,15 +271,15 @@ object ProviderCardStore {
                     val key = keys.next().trim().uppercase(Locale.ROOT)
                     val obj = root.optJSONObject(key) ?: continue
                     val code = obj.optString("code", "").trim()
+                    val ssid = obj.optString("ssid", "").trim()
                     val time = obj.optLong("time", 0L)
                     if (key.isNotBlank() && code.isNotBlank()) {
-                        parsed[key] = ProviderCardEntry(code = code, time = time)
+                        parsed[key] = ProviderCardEntry(code = code, ssid = ssid, time = time)
                     }
                 }
             }
         }
-        _entriesFlow.value = parsed.toMap()
-        isInitialized = true
+        return parsed.toMap()
     }
 
     private fun persistLocked(
@@ -240,6 +290,7 @@ object ProviderCardStore {
         for ((key, entry) in map) {
             val item = JSONObject().apply {
                 put("code", entry.code)
+                put("ssid", entry.ssid)
                 put("time", entry.time)
             }
             root.put(key, item)

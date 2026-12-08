@@ -535,19 +535,17 @@ class OverlayBubbleService :
             setContent {
                 KartiTheme {
                     val liveSsid by liveWifiSsid.collectAsStateWithLifecycle()
-                    val wifiConnected by isWifiConnected.collectAsStateWithLifecycle()
                     val detectedFallback by CardDispatchCoordinator.detectedNetworkName.collectAsStateWithLifecycle()
                     val lastCardByProvider by ProviderCardStore.entriesFlow(this@OverlayBubbleService)
                         .collectAsStateWithLifecycle()
 
-                    val activeNetworkName = liveSsid.ifBlank {
-                        if (wifiConnected) detectedFallback else ""
-                    }
+                    val activeNetworkName = liveSsid.ifBlank { detectedFallback }
                     val providerKey = remember(activeNetworkName) {
                         ProviderCardStore.getProviderKey(activeNetworkName)
                     }
                     val matchedProviderCard = remember(providerKey, lastCardByProvider) {
                         ProviderCardStore.findMatchingCard(lastCardByProvider, providerKey)
+                            ?: ProviderCardStore.readLastCardForProvider(this@OverlayBubbleService, providerKey)
                     }
 
                     val selectedCard = selectedCardState.value

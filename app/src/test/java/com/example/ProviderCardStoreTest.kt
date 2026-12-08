@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.test.core.app.ApplicationProvider
 import com.example.data.local.ProviderCardEntry
 import com.example.data.local.ProviderCardStore
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
@@ -20,7 +21,7 @@ class ProviderCardStoreTest {
     @Before
     fun setUp() {
         context = ApplicationProvider.getApplicationContext()
-        context.getSharedPreferences("karti_provider_cards_prefs", Context.MODE_PRIVATE)
+        context.getSharedPreferences(ProviderCardStore.PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
             .clear()
             .commit()
@@ -28,14 +29,18 @@ class ProviderCardStoreTest {
     }
 
     @Test
-    fun getProviderKeyUnifiesSameProviderNetworks() {
+    fun getProviderKeyUnifiesAllProviderVariantsBeforeSplitting() {
         val fadhaVariants = listOf(
             "FADHA.NET_40",
             "FADHA.NET_41",
             "FADHA.NET_41 5G",
+            "#__FADHAA.NET_16",
+            "#__FADHAA.NET_16\uD83D\uDE80 5G",
             "#_FADHAA.NET_91 5G",
-            "#__FADHAA.NET_46 5G",
+            "\u200F#_FADHAA.NET_91",
             "FADHAA.NeT-60 2G",
+            "FADHAA1",
+            "FADHAA NET 17",
             "\"FADHA.NET_40\""
         )
         for (ssid in fadhaVariants) {
@@ -44,53 +49,71 @@ class ProviderCardStoreTest {
 
         assertEquals("AQAMAR", ProviderCardStore.getProviderKey("AQAMAR-NET-08"))
         assertEquals("AQAMAR", ProviderCardStore.getProviderKey("AQAMARNET - _-18"))
-        assertEquals("SPIDER", ProviderCardStore.getProviderKey("SPIDER.NET_2"))
-        assertEquals("SPIDER", ProviderCardStore.getProviderKey("SPIDER. NET_130_5G"))
-        assertEquals("ATAQ", ProviderCardStore.getProviderKey("ATAQ.NET_1"))
-        assertEquals("STEP", ProviderCardStore.getProviderKey("STEP.NET-1"))
+        assertEquals("AQAMAR", ProviderCardStore.getProviderKey("AQMARNET- 20"))
+        assertEquals("SPIDER", ProviderCardStore.getProviderKey("SPIDER. NET-340"))
+        assertEquals("SPIDER", ProviderCardStore.getProviderKey("SPIDER. NET_130_4G"))
+        assertEquals("ATAQ", ProviderCardStore.getProviderKey("7-ATAQ.NET"))
+        assertEquals("STEP", ProviderCardStore.getProviderKey("STEP.NET-2"))
         assertEquals("STEP", ProviderCardStore.getProviderKey("STPE.NET-57"))
-        assertEquals("ALHADATH", ProviderCardStore.getProviderKey("ALHADATH.NET_12"))
+        assertEquals("AL_HADATH", ProviderCardStore.getProviderKey("AL_HADATH.NET_505_4G"))
+        assertEquals("", ProviderCardStore.getProviderKey("<unknown ssid>"))
+        assertEquals("", ProviderCardStore.getProviderKey(null))
     }
 
     @Test
     fun maskCardCodeShowsFirstFourAndLastTwoDigits() {
         assertEquals("6601••52", ProviderCardStore.maskCardCode("6601164252"))
         assertEquals("1234••67", ProviderCardStore.maskCardCode("1234567"))
-        assertEquals("12••56", ProviderCardStore.maskCardCode("123456"))
+        assertEquals("1234••56", ProviderCardStore.maskCardCode("123456"))
+        assertEquals("1234", ProviderCardStore.maskCardCode("1234"))
     }
 
     @Test
-    fun savesAndRetrievesLastCardByProviderWithFlexibleIncludesMatching() {
-        ProviderCardStore.recordSuccessfulLogin(
+    fun savesJsonInFastPrefsByProviderKeyAndRetrievesAcrossSiblingTowers() {
+        ProviderCardStore.saveLastCardForSsid(
             context = context,
+            ssid = "FADHA.NET_40",
             code = "6601164252",
-            fallbackNetworkName = "FADHA.NET_40",
             time = 1000L
         )
 
-        // Reset in-memory cache to verify genuine persistence across restarts
+        // Verify exact JSON schema stored in karti_bubble_fast_prefs -> last_card_by_provider
+        val rawJson = context.getSharedPreferences(ProviderCardStore.PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(ProviderCardStore.KEY_LAST_CARD_BY_PROVIDER, "")
+            .orEmpty()
+        val root = JSONObject(rawJson)
+        val fadhaObj = root.getJSONObject("FADHA")
+        assertEquals("6601164252", fadhaObj.getString("code"))
+        assertEquals("FADHA.NET_40", fadhaObj.getString("ssid"))
+        assertEquals(1000L, fadhaObj.getLong("time"))
+
+        // Clear memory cache to verify synchronous SharedPreferences read across sibling towers
         ProviderCardStore.resetInMemoryCacheForTest()
 
-        val savedMap = ProviderCardStore.getLastCardByProvider(context)
-        val matchedFromVariant = ProviderCardStore.findMatchingCard(
-            savedMap,
-            ProviderCardStore.getProviderKey("#_FADHAA.NET_91 5G")
-        )
-        assertNotNull(matchedFromVariant)
-        assertEquals("6601164252", matchedFromVariant?.code)
+        val siblingKey = ProviderCardStore.getProviderKey("#__FADHAA.NET_16\uD83D\uDE80 5G")
+        val matchedFromSibling = ProviderCardStore.readLastCardForProvider(context, siblingKey)
+        assertNotNull(matchedFromSibling)
+        assertEquals("6601164252", matchedFromSibling?.code)
 
-        // Flexible includes match even with non-normalized key variants
-        val mapWithLongKey = mapOf(
-            "ALHADATHNET" to ProviderCardEntry("9988776655", 2000L)
+        val matchedFromFadhaa1 = ProviderCardStore.readLastCardForProvider(
+            context,
+            ProviderCardStore.getProviderKey("FADHAA1")
         )
-        val flexMatch = ProviderCardStore.findMatchingCard(mapWithLongKey, "ALHADATH")
+        assertNotNull(matchedFromFadhaa1)
+        assertEquals("6601164252", matchedFromFadhaa1?.code)
+
+        // Flexible includes match even with non-normalized keys
+        val mapWithLongKey = mapOf(
+            "MYCUSTOMPROVIDERNET" to ProviderCardEntry("9988776655", "MY_CUSTOM", 2000L)
+        )
+        val flexMatch = ProviderCardStore.findMatchingCard(mapWithLongKey, "MYCUSTOM")
         assertNotNull(flexMatch)
         assertEquals("9988776655", flexMatch?.code)
 
-        // Unknown / never-used provider must return null
-        val noMatch = ProviderCardStore.findMatchingCard(
-            savedMap,
-            ProviderCardStore.getProviderKey("SPIDER.NET_2")
+        // Unknown / never-used provider returns null
+        val noMatch = ProviderCardStore.readLastCardForProvider(
+            context,
+            ProviderCardStore.getProviderKey("SPIDER. NET-340")
         )
         assertNull(noMatch)
     }
