@@ -8,6 +8,7 @@ import android.provider.Settings
 import android.widget.Toast
 import com.example.KartiApplication
 import com.example.PortalBrowserActivity
+import com.example.data.local.ProviderCardStore
 import com.example.utils.PermissionHelper
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -186,10 +187,24 @@ object CardDispatchCoordinator {
     fun markPortalLoginSuccess(context: Context, code: String) {
         val cleanCode = code.trim()
         val app = context.applicationContext as? KartiApplication
-        val network = _detectedNetworkName.value
+        val liveSsid = ProviderCardStore.resolveCurrentWifiSsid(context)
+        val network = liveSsid.ifBlank { _detectedNetworkName.value }
+        if (liveSsid.isNotBlank() && liveSsid != _detectedNetworkName.value) {
+            updateDetectedNetwork(context, liveSsid)
+        }
         _pendingCardCode.value = null
         _autoFillStatus.value = AutoFillStatus.FilledAndSubmitted(cleanCode, network)
         scope.launch {
+            val storedLastNetwork = if (network.isBlank()) {
+                app?.settingsDataStore?.settingsFlow?.first()?.lastNetworkName.orEmpty()
+            } else {
+                network
+            }
+            ProviderCardStore.recordSuccessfulLogin(
+                context = context,
+                code = cleanCode,
+                fallbackNetworkName = storedLastNetwork
+            )
             app?.cardHistoryRepository?.markSubmitted(cleanCode)
         }
     }

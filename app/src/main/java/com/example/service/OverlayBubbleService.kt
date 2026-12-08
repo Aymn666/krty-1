@@ -3,19 +3,30 @@ package com.example.service
 import android.annotation.SuppressLint
 import android.app.Notification
 import android.app.PendingIntent
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.drawable.GradientDrawable
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
+import android.net.wifi.WifiInfo
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.WindowManager
 import android.widget.FrameLayout
 import android.widget.ImageView
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -28,14 +39,19 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.ConfirmationNumber
 import androidx.compose.material.icons.filled.NetworkCheck
 import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.VisibilityOff
@@ -52,10 +68,14 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.ViewCompositionStrategy
@@ -82,12 +102,18 @@ import com.example.KartiApplication
 import com.example.MainActivity
 import com.example.R
 import com.example.SignalOptimizerActivity
+import com.example.data.local.ProviderCardEntry
+import com.example.data.local.ProviderCardStore
+import com.example.ui.components.CardBeamQrModal
+import com.example.ui.components.ScannedCodeReviewPanel
 import com.example.ui.theme.CyanSecondary
 import com.example.ui.theme.DeepNavySurface
+import com.example.ui.theme.ElevatedNavyCard
 import com.example.ui.theme.EmeraldPrimary
 import com.example.ui.theme.KartiTheme
 import com.example.ui.theme.MidnightBg
 import com.example.utils.PermissionHelper
+import com.example.utils.QrBeamCodec
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
@@ -110,9 +136,14 @@ class OverlayBubbleService :
     private var windowManager: WindowManager? = null
     private var bubbleRoot: FrameLayout? = null
     private var quickMenuOverlayView: ComposeView? = null
+    private var quickMenuOverlayParams: WindowManager.LayoutParams? = null
     private var layoutParams: WindowManager.LayoutParams? = null
 
     private val isQuickMenuVisible = MutableStateFlow(false)
+    private val liveWifiSsid = MutableStateFlow("")
+    private val isWifiConnected = MutableStateFlow(false)
+    private var wifiConnectivityCallback: ConnectivityManager.NetworkCallback? = null
+    private var wifiBroadcastReceiver: BroadcastReceiver? = null
 
     override fun onCreate() {
         savedStateRegistryController.performRestore(null)
@@ -125,6 +156,7 @@ class OverlayBubbleService :
         CardDispatchCoordinator.setBubbleRunning(true)
         setupBubbleWindow()
         observePortalVisibility()
+        registerLiveWifiObserver()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -137,10 +169,123 @@ class OverlayBubbleService :
         if (networkName.isNotBlank()) {
             CardDispatchCoordinator.updateDetectedNetwork(this, networkName)
         }
+        refreshLiveWifiState()
         if (bubbleRoot == null && PermissionHelper.isOverlayGranted(this)) {
             setupBubbleWindow()
         }
         return START_STICKY
+    }
+
+    private fun registerLiveWifiObserver() {
+        refreshLiveWifiState()
+
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        if (cm != null && wifiConnectivityCallback == null) {
+            val callback = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                object : ConnectivityManager.NetworkCallback(FLAG_INCLUDE_LOCATION_INFO) {
+                    override fun onAvailable(network: Network) {
+                        refreshLiveWifiState()
+                    }
+
+                    override fun onCapabilitiesChanged(
+                        network: Network,
+                        networkCapabilities: NetworkCapabilities
+                    ) {
+                        val directSsid = ProviderCardStore.cleanRawSsid(
+                            (networkCapabilities.transportInfo as? WifiInfo)?.ssid
+                        )
+                        refreshLiveWifiState(directSsid)
+                    }
+
+                    override fun onLost(network: Network) {
+                        refreshLiveWifiState()
+                    }
+                }
+            } else {
+                object : ConnectivityManager.NetworkCallback() {
+                    override fun onAvailable(network: Network) {
+                        refreshLiveWifiState()
+                    }
+
+                    override fun onCapabilitiesChanged(
+                        network: Network,
+                        networkCapabilities: NetworkCapabilities
+                    ) {
+                        val directSsid = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                            ProviderCardStore.cleanRawSsid(
+                                (networkCapabilities.transportInfo as? WifiInfo)?.ssid
+                            )
+                        } else {
+                            ""
+                        }
+                        refreshLiveWifiState(directSsid)
+                    }
+
+                    override fun onLost(network: Network) {
+                        refreshLiveWifiState()
+                    }
+                }
+            }
+            val request = NetworkRequest.Builder()
+                .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                .build()
+            runCatching {
+                cm.registerNetworkCallback(request, callback)
+                wifiConnectivityCallback = callback
+            }
+        }
+
+        if (wifiBroadcastReceiver == null) {
+            val receiver = object : BroadcastReceiver() {
+                override fun onReceive(context: Context?, intent: Intent?) {
+                    refreshLiveWifiState()
+                }
+            }
+            val filter = IntentFilter().apply {
+                @Suppress("DEPRECATION")
+                addAction(WifiManager.NETWORK_STATE_CHANGED_ACTION)
+                addAction(WifiManager.WIFI_STATE_CHANGED_ACTION)
+            }
+            runCatching {
+                ContextCompat.registerReceiver(
+                    this,
+                    receiver,
+                    filter,
+                    ContextCompat.RECEIVER_EXPORTED
+                )
+                wifiBroadcastReceiver = receiver
+            }
+        }
+    }
+
+    private fun unregisterLiveWifiObserver() {
+        wifiConnectivityCallback?.let { cb ->
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            runCatching { cm?.unregisterNetworkCallback(cb) }
+        }
+        wifiConnectivityCallback = null
+        wifiBroadcastReceiver?.let { receiver ->
+            runCatching { unregisterReceiver(receiver) }
+        }
+        wifiBroadcastReceiver = null
+    }
+
+    private fun refreshLiveWifiState(hintSsid: String = "") {
+        val connected = ProviderCardStore.hasActiveWifiTransport(this)
+        isWifiConnected.value = connected
+        if (!connected) {
+            liveWifiSsid.value = ""
+            return
+        }
+        val resolved = hintSsid.ifBlank { ProviderCardStore.resolveCurrentWifiSsid(this) }
+        if (resolved.isNotBlank()) {
+            liveWifiSsid.value = resolved
+            if (resolved != CardDispatchCoordinator.detectedNetworkName.value) {
+                CardDispatchCoordinator.updateDetectedNetwork(this, resolved)
+            }
+        } else {
+            liveWifiSsid.value = ""
+        }
     }
 
     private fun observePortalVisibility() {
@@ -329,6 +474,7 @@ class OverlayBubbleService :
     }
 
     private fun onBubbleTapped() {
+        refreshLiveWifiState()
         if (!PermissionHelper.isOverlayGranted(this)) {
             CardDispatchCoordinator.openInAppPortal(
                 context = this,
@@ -362,24 +508,161 @@ class OverlayBubbleService :
     private fun showQuickMenuOverlay() {
         if (quickMenuOverlayView != null) return
         val wm = windowManager ?: return
+        refreshLiveWifiState()
         isQuickMenuVisible.value = true
+
+        val selectedCardState = mutableStateOf<ProviderCardEntry?>(null)
+        val beamCodeState = mutableStateOf<String?>(null)
 
         val view = ComposeView(this).apply {
             setViewTreeLifecycleOwner(this@OverlayBubbleService)
             setViewTreeViewModelStoreOwner(this@OverlayBubbleService)
             setViewTreeSavedStateRegistryOwner(this@OverlayBubbleService)
             setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnDetachedFromWindow)
+            isFocusableInTouchMode = true
+            setOnKeyListener { _, keyCode, event ->
+                if (keyCode == KeyEvent.KEYCODE_BACK && event.action == KeyEvent.ACTION_UP) {
+                    when {
+                        beamCodeState.value != null -> beamCodeState.value = null
+                        selectedCardState.value != null -> selectedCardState.value = null
+                        else -> dismissQuickMenuOverlay()
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
             setContent {
                 KartiTheme {
-                    val networkName by CardDispatchCoordinator.detectedNetworkName.collectAsStateWithLifecycle()
+                    val liveSsid by liveWifiSsid.collectAsStateWithLifecycle()
+                    val wifiConnected by isWifiConnected.collectAsStateWithLifecycle()
+                    val detectedFallback by CardDispatchCoordinator.detectedNetworkName.collectAsStateWithLifecycle()
+                    val lastCardByProvider by ProviderCardStore.entriesFlow(this@OverlayBubbleService)
+                        .collectAsStateWithLifecycle()
+
+                    val activeNetworkName = liveSsid.ifBlank {
+                        if (wifiConnected) detectedFallback else ""
+                    }
+                    val providerKey = remember(activeNetworkName) {
+                        ProviderCardStore.getProviderKey(activeNetworkName)
+                    }
+                    val matchedProviderCard = remember(providerKey, lastCardByProvider) {
+                        ProviderCardStore.findMatchingCard(lastCardByProvider, providerKey)
+                    }
+
+                    val selectedCard = selectedCardState.value
+                    val activeBeamCode = beamCodeState.value
+
                     CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
-                        BubbleQuickMenuContent(
-                            networkName = networkName,
-                            onScanCard = { launchScannerFromBubble() },
-                            onOptimizeSignal = { startSignalOptimizationFromBubble() },
-                            onHideBubble = { stopBubbleImmediately() },
-                            onDismiss = { dismissQuickMenuOverlay() }
-                        )
+                        Box(modifier = Modifier.fillMaxSize()) {
+                            if (selectedCard == null) {
+                                BubbleQuickMenuContent(
+                                    networkName = activeNetworkName,
+                                    matchedLastCard = matchedProviderCard,
+                                    onScanCard = { launchScannerFromBubble() },
+                                    onOpenLastCard = { card -> selectedCardState.value = card },
+                                    onOptimizeSignal = { startSignalOptimizationFromBubble() },
+                                    onHideBubble = { stopBubbleImmediately() },
+                                    onDismiss = { dismissQuickMenuOverlay() }
+                                )
+                            } else {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .background(androidx.compose.ui.graphics.Color.Black.copy(alpha = 0.68f))
+                                        .imePadding()
+                                        .clickable(
+                                            interactionSource = remember { MutableInteractionSource() },
+                                            indication = null,
+                                            onClick = { dismissQuickMenuOverlay() }
+                                        )
+                                        .padding(horizontal = 16.dp, vertical = 20.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .widthIn(max = 520.dp)
+                                            .verticalScroll(rememberScrollState())
+                                            .clickable(
+                                                interactionSource = remember { MutableInteractionSource() },
+                                                indication = null,
+                                                onClick = {}
+                                            ),
+                                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                                    ) {
+                                        ScannedCodeReviewPanel(
+                                            initialCode = selectedCard.code,
+                                            confidence = 1.0f,
+                                            alternatives = emptyList(),
+                                            sourceLabel = if (providerKey.isNotBlank()) {
+                                                "آخر كرت لشبكة $providerKey"
+                                            } else {
+                                                "آخر كرت لهذه الشبكة"
+                                            },
+                                            rescanLabel = "رجوع",
+                                            networkName = activeNetworkName,
+                                            onShareBeam = { finalCode ->
+                                                beamCodeState.value = finalCode
+                                            },
+                                            onSilentLogin = { finalCode ->
+                                                dismissQuickMenuOverlay()
+                                                CardDispatchCoordinator.startSilentLogin(
+                                                    context = this@OverlayBubbleService,
+                                                    code = finalCode
+                                                )
+                                            },
+                                            onConnectDirect = { finalCode ->
+                                                dismissQuickMenuOverlay()
+                                                CardDispatchCoordinator.openInAppPortal(
+                                                    context = this@OverlayBubbleService,
+                                                    autoStartScanner = false,
+                                                    prefillCode = finalCode,
+                                                    forceAutoClick = true
+                                                )
+                                            },
+                                            onCopyOnly = { finalCode ->
+                                                CardDispatchCoordinator.copyToClipboard(
+                                                    context = this@OverlayBubbleService,
+                                                    code = finalCode,
+                                                    showToast = true
+                                                )
+                                            },
+                                            onRescan = {
+                                                selectedCardState.value = null
+                                            }
+                                        )
+                                    }
+                                }
+                            }
+
+                            if (!activeBeamCode.isNullOrBlank()) {
+                                CardBeamQrModal(
+                                    code = activeBeamCode,
+                                    networkName = activeNetworkName,
+                                    onCopyCode = { copied ->
+                                        CardDispatchCoordinator.copyToClipboard(
+                                            context = this@OverlayBubbleService,
+                                            code = copied,
+                                            showToast = true
+                                        )
+                                    },
+                                    onShareText = { codeToShare, netToShare ->
+                                        QrBeamCodec.shareCardAsText(
+                                            context = this@OverlayBubbleService,
+                                            code = codeToShare,
+                                            networkName = netToShare
+                                        )
+                                    },
+                                    onOverlayBrightnessChange = { maxBrightness ->
+                                        setQuickMenuOverlayMaxBrightness(maxBrightness)
+                                    },
+                                    onDismiss = {
+                                        beamCodeState.value = null
+                                    }
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -393,10 +676,27 @@ class OverlayBubbleService :
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.CENTER
+            @Suppress("DEPRECATION")
+            softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
         }
 
         quickMenuOverlayView = view
-        runCatching { wm.addView(view, overlayParams) }
+        quickMenuOverlayParams = overlayParams
+        runCatching {
+            wm.addView(view, overlayParams)
+            view.requestFocus()
+        }
+    }
+
+    private fun setQuickMenuOverlayMaxBrightness(enabled: Boolean) {
+        val view = quickMenuOverlayView ?: return
+        val params = quickMenuOverlayParams ?: return
+        params.screenBrightness = if (enabled) {
+            WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_FULL
+        } else {
+            WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+        }
+        runCatching { windowManager?.updateViewLayout(view, params) }
     }
 
     private fun dismissQuickMenuOverlay() {
@@ -405,6 +705,7 @@ class OverlayBubbleService :
             runCatching { windowManager?.removeViewImmediate(view) }
         }
         quickMenuOverlayView = null
+        quickMenuOverlayParams = null
     }
 
     private fun startSignalOptimizationFromBubble() {
@@ -431,6 +732,7 @@ class OverlayBubbleService :
     }
 
     override fun onDestroy() {
+        unregisterLiveWifiObserver()
         dismissQuickMenuOverlay()
         CardDispatchCoordinator.setBubbleRunning(false)
         bubbleRoot?.let { view ->
@@ -451,7 +753,9 @@ class OverlayBubbleService :
 @Composable
 private fun BubbleQuickMenuContent(
     networkName: String,
+    matchedLastCard: ProviderCardEntry?,
     onScanCard: () -> Unit,
+    onOpenLastCard: (ProviderCardEntry) -> Unit,
     onOptimizeSignal: () -> Unit,
     onHideBubble: () -> Unit,
     onDismiss: () -> Unit
@@ -545,6 +849,7 @@ private fun BubbleQuickMenuContent(
                     }
                 }
 
+                // 1. Scan Card Now
                 Button(
                     onClick = onScanCard,
                     modifier = Modifier
@@ -566,6 +871,91 @@ private fun BubbleQuickMenuContent(
                     Text("مسح كرت الآن 📷", fontWeight = FontWeight.Bold)
                 }
 
+                // 2. Last Card for This Network Provider (Smart Provider Grouping)
+                val hasLastCard = matchedLastCard != null && matchedLastCard.code.isNotBlank()
+                val lastCardButtonShape = RoundedCornerShape(14.dp)
+                val lastCardBrush = remember {
+                    Brush.horizontalGradient(
+                        listOf(
+                            EmeraldPrimary.copy(alpha = 0.20f),
+                            CyanSecondary.copy(alpha = 0.22f)
+                        )
+                    )
+                }
+                val lastCardBorderBrush = remember {
+                    Brush.horizontalGradient(
+                        listOf(
+                            EmeraldPrimary.copy(alpha = 0.85f),
+                            CyanSecondary.copy(alpha = 0.85f)
+                        )
+                    )
+                }
+
+                Surface(
+                    shape = lastCardButtonShape,
+                    color = if (hasLastCard) {
+                        androidx.compose.ui.graphics.Color.Transparent
+                    } else {
+                        ElevatedNavyCard
+                    },
+                    border = if (hasLastCard) {
+                        BorderStroke(1.2.dp, lastCardBorderBrush)
+                    } else {
+                        BorderStroke(1.dp, androidx.compose.ui.graphics.Color.White.copy(alpha = 0.14f))
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 50.dp)
+                        .alpha(if (hasLastCard) 1f else 0.4f)
+                        .clip(lastCardButtonShape)
+                        .then(
+                            if (hasLastCard) {
+                                Modifier
+                                    .background(lastCardBrush)
+                                    .clickable {
+                                        matchedLastCard?.let(onOpenLastCard)
+                                    }
+                            } else {
+                                Modifier
+                            }
+                        )
+                        .testTag("bubble_menu_last_card")
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                        horizontalArrangement = Arrangement.Center,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.ConfirmationNumber,
+                            contentDescription = null,
+                            tint = if (hasLastCard) EmeraldPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = if (hasLastCard) {
+                                val masked = ProviderCardStore.maskCardCode(matchedLastCard!!.code)
+                                "آخر كرت لهذه الشبكة: \u2066$masked\u2069 🎫"
+                            } else {
+                                "لا يوجد كرت سابق لهذه الشبكة"
+                            },
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = if (hasLastCard) FontWeight.Bold else FontWeight.Medium,
+                            color = if (hasLastCard) {
+                                androidx.compose.ui.graphics.Color.White
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+
+                // 3. Optimize Signal
                 FilledTonalButton(
                     onClick = onOptimizeSignal,
                     modifier = Modifier
@@ -584,6 +974,7 @@ private fun BubbleQuickMenuContent(
                     Text("تحسين الاتصال 📶", fontWeight = FontWeight.Bold)
                 }
 
+                // 4. Hide Bubble
                 OutlinedButton(
                     onClick = onHideBubble,
                     modifier = Modifier
