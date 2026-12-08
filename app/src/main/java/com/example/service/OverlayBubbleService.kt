@@ -18,6 +18,7 @@ import android.net.NetworkRequest
 import android.net.wifi.WifiInfo
 import android.net.wifi.WifiManager
 import android.os.Build
+import android.util.Log
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.MotionEvent
@@ -67,6 +68,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -98,12 +100,13 @@ import androidx.savedstate.SavedStateRegistry
 import androidx.savedstate.SavedStateRegistryController
 import androidx.savedstate.SavedStateRegistryOwner
 import androidx.savedstate.setViewTreeSavedStateRegistryOwner
+import com.example.BuildConfig
 import com.example.KartiApplication
 import com.example.MainActivity
 import com.example.R
 import com.example.SignalOptimizerActivity
-import com.example.data.local.ProviderCardEntry
-import com.example.data.local.ProviderCardStore
+import com.example.data.local.LastCardByProviderStore
+import com.example.data.local.LastProviderCard
 import com.example.ui.components.CardBeamQrModal
 import com.example.ui.components.ScannedCodeReviewPanel
 import com.example.ui.theme.CyanSecondary
@@ -140,6 +143,7 @@ class OverlayBubbleService :
     private var layoutParams: WindowManager.LayoutParams? = null
 
     private val isQuickMenuVisible = MutableStateFlow(false)
+    private val quickMenuOpenVersion = MutableStateFlow(0L)
     private val liveWifiSsid = MutableStateFlow("")
     private val isWifiConnected = MutableStateFlow(false)
     private var wifiConnectivityCallback: ConnectivityManager.NetworkCallback? = null
@@ -148,6 +152,7 @@ class OverlayBubbleService :
     override fun onCreate() {
         savedStateRegistryController.performRestore(null)
         super.onCreate()
+        LastCardByProviderStore.ensureListenerRegistered(applicationContext)
         startBubbleForeground()
         if (!PermissionHelper.isOverlayGranted(this)) {
             stopSelf()
@@ -191,7 +196,7 @@ class OverlayBubbleService :
                         network: Network,
                         networkCapabilities: NetworkCapabilities
                     ) {
-                        val directSsid = ProviderCardStore.cleanRawSsid(
+                        val directSsid = LastCardByProviderStore.cleanRawSsid(
                             (networkCapabilities.transportInfo as? WifiInfo)?.ssid
                         )
                         refreshLiveWifiState(directSsid)
@@ -212,7 +217,7 @@ class OverlayBubbleService :
                         networkCapabilities: NetworkCapabilities
                     ) {
                         val directSsid = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                            ProviderCardStore.cleanRawSsid(
+                            LastCardByProviderStore.cleanRawSsid(
                                 (networkCapabilities.transportInfo as? WifiInfo)?.ssid
                             )
                         } else {
@@ -271,13 +276,14 @@ class OverlayBubbleService :
     }
 
     private fun refreshLiveWifiState(hintSsid: String = "") {
-        val connected = ProviderCardStore.hasActiveWifiTransport(this)
+        val connected = LastCardByProviderStore.hasActiveWifiTransport(this)
         isWifiConnected.value = connected
         if (!connected) {
             liveWifiSsid.value = ""
             return
         }
-        val resolved = hintSsid.ifBlank { ProviderCardStore.resolveCurrentWifiSsid(this) }
+        val resolved = LastCardByProviderStore.cleanRawSsid(hintSsid)
+            .ifBlank { LastCardByProviderStore.resolveCurrentWifiSsid(this) }
         if (resolved.isNotBlank()) {
             liveWifiSsid.value = resolved
             if (resolved != CardDispatchCoordinator.detectedNetworkName.value) {
@@ -509,9 +515,10 @@ class OverlayBubbleService :
         if (quickMenuOverlayView != null) return
         val wm = windowManager ?: return
         refreshLiveWifiState()
+        quickMenuOpenVersion.value = quickMenuOpenVersion.value + 1L
         isQuickMenuVisible.value = true
 
-        val selectedCardState = mutableStateOf<ProviderCardEntry?>(null)
+        val selectedCardState = mutableStateOf<LastProviderCard?>(null)
         val beamCodeState = mutableStateOf<String?>(null)
 
         val view = ComposeView(this).apply {
@@ -536,16 +543,46 @@ class OverlayBubbleService :
                 KartiTheme {
                     val liveSsid by liveWifiSsid.collectAsStateWithLifecycle()
                     val detectedFallback by CardDispatchCoordinator.detectedNetworkName.collectAsStateWithLifecycle()
-                    val lastCardByProvider by ProviderCardStore.entriesFlow(this@OverlayBubbleService)
-                        .collectAsStateWithLifecycle()
+                    val storeVersion by LastCardByProviderStore.updatesFlow.collectAsStateWithLifecycle()
+                    val openVersion by quickMenuOpenVersion.collectAsStateWithLifecycle()
 
-                    val activeNetworkName = liveSsid.ifBlank { detectedFallback }
-                    val providerKey = remember(activeNetworkName) {
-                        ProviderCardStore.getProviderKey(activeNetworkName)
+                    val displayedSsid = liveSsid.ifBlank { detectedFallback }
+                    val providerKey = remember(displayedSsid) {
+                        LastCardByProviderStore.getProviderKey(displayedSsid)
                     }
-                    val matchedProviderCard = remember(providerKey, lastCardByProvider) {
-                        ProviderCardStore.findMatchingCard(lastCardByProvider, providerKey)
-                            ?: ProviderCardStore.readLastCardForProvider(this@OverlayBubbleService, providerKey)
+                    var matchedProviderCard by remember(displayedSsid, providerKey, storeVersion, openVersion) {
+                        mutableStateOf(
+                            LastCardByProviderStore.getLastCard(applicationContext, displayedSsid)
+                                ?: LastCardByProviderStore.getLastCardByProvider(applicationContext, providerKey)
+                        )
+                    }
+
+                    LaunchedEffect(displayedSsid, providerKey, storeVersion, openVersion) {
+                        val fresh = LastCardByProviderStore.getLastCard(applicationContext, displayedSsid)
+                            ?: LastCardByProviderStore.getLastCardByProvider(applicationContext, providerKey)
+                        if (fresh != null) {
+                            matchedProviderCard = fresh
+                            if (BuildConfig.DEBUG) {
+                                Log.d(
+                                    "LAST_CARD",
+                                    "quickMenuRead open=$openVersion ver=$storeVersion ssid='$displayedSsid' key=$providerKey matched=${LastCardByProviderStore.maskCardCode(fresh.code)}"
+                                )
+                            }
+                        } else if (providerKey.isNotBlank()) {
+                            val migrated = LastCardByProviderStore.findRoomFallbackAndMigrate(
+                                context = applicationContext,
+                                ssidOrProvider = displayedSsid.ifBlank { providerKey }
+                            )
+                            matchedProviderCard = migrated
+                            if (BuildConfig.DEBUG) {
+                                Log.d(
+                                    "LAST_CARD",
+                                    "quickMenuRoomFallback open=$openVersion ver=$storeVersion ssid='$displayedSsid' key=$providerKey matched=${migrated?.let { LastCardByProviderStore.maskCardCode(it.code) } ?: "null"}"
+                                )
+                            }
+                        } else {
+                            matchedProviderCard = null
+                        }
                     }
 
                     val selectedCard = selectedCardState.value
@@ -555,7 +592,7 @@ class OverlayBubbleService :
                         Box(modifier = Modifier.fillMaxSize()) {
                             if (selectedCard == null) {
                                 BubbleQuickMenuContent(
-                                    networkName = activeNetworkName,
+                                    networkName = displayedSsid,
                                     matchedLastCard = matchedProviderCard,
                                     onScanCard = { launchScannerFromBubble() },
                                     onOpenLastCard = { card -> selectedCardState.value = card },
@@ -599,7 +636,7 @@ class OverlayBubbleService :
                                                 "آخر كرت لهذه الشبكة"
                                             },
                                             rescanLabel = "رجوع",
-                                            networkName = activeNetworkName,
+                                            networkName = displayedSsid,
                                             onShareBeam = { finalCode ->
                                                 beamCodeState.value = finalCode
                                             },
@@ -637,7 +674,7 @@ class OverlayBubbleService :
                             if (!activeBeamCode.isNullOrBlank()) {
                                 CardBeamQrModal(
                                     code = activeBeamCode,
-                                    networkName = activeNetworkName,
+                                    networkName = displayedSsid,
                                     onCopyCode = { copied ->
                                         CardDispatchCoordinator.copyToClipboard(
                                             context = this@OverlayBubbleService,
@@ -751,9 +788,9 @@ class OverlayBubbleService :
 @Composable
 private fun BubbleQuickMenuContent(
     networkName: String,
-    matchedLastCard: ProviderCardEntry?,
+    matchedLastCard: LastProviderCard?,
     onScanCard: () -> Unit,
-    onOpenLastCard: (ProviderCardEntry) -> Unit,
+    onOpenLastCard: (LastProviderCard) -> Unit,
     onOptimizeSignal: () -> Unit,
     onHideBubble: () -> Unit,
     onDismiss: () -> Unit
@@ -935,7 +972,7 @@ private fun BubbleQuickMenuContent(
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
                             text = if (hasLastCard) {
-                                val masked = ProviderCardStore.maskCardCode(matchedLastCard!!.code)
+                                val masked = LastCardByProviderStore.maskCardCode(matchedLastCard!!.code)
                                 "آخر كرت لهذه الشبكة: \u2066$masked\u2069 🎫"
                             } else {
                                 "لا يوجد كرت سابق لهذه الشبكة"

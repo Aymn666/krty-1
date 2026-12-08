@@ -9,6 +9,7 @@ import androidx.lifecycle.viewModelScope
 import com.example.KartiApplication
 import com.example.data.local.CardScanEntity
 import com.example.data.local.KartiSettings
+import com.example.data.local.LastCardByProviderStore
 import com.example.service.AutoFillStatus
 import com.example.service.CardDispatchCoordinator
 import com.example.service.OverlayBubbleService
@@ -92,6 +93,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _permissions.value = currentPerms
         if (currentPerms.overlayGranted) {
             _hasAttemptedOverlayGrant.value = false
+        }
+        val liveSsid = LastCardByProviderStore.resolveCurrentWifiSsid(app)
+        if (liveSsid.isNotBlank()) {
+            CardDispatchCoordinator.updateDetectedNetwork(app, liveSsid)
         }
     }
 

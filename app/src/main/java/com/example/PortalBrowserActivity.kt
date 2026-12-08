@@ -102,7 +102,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.local.KartiSettings
-import com.example.data.local.ProviderCardStore
+import com.example.data.local.LastCardByProviderStore
 import com.example.ocr.OcrAnalyzer
 import com.example.ocr.OcrScanState
 import com.example.service.CardDispatchCoordinator
@@ -236,6 +236,9 @@ private fun PortalBrowserScreen(
     var injectionAttempts by remember { mutableIntStateOf(0) }
     var hasSubmittedCode by remember { mutableStateOf(false) }
     var lastSubmittedCode by remember { mutableStateOf<String?>(null) }
+    var submittedCardCode by remember { mutableStateOf<String?>(null) }
+    var submittedNetworkName by remember { mutableStateOf("") }
+    var savedSuccessForCurrentSubmission by remember { mutableStateOf(false) }
     var isOnBalancePage by remember { mutableStateOf(false) }
     var balancePromptDismissed by remember { mutableStateOf(false) }
     var portalErrorDetected by remember { mutableStateOf(false) }
@@ -310,12 +313,28 @@ private fun PortalBrowserScreen(
                 isOnBalancePage = true
                 portalErrorDetected = false
                 statusBannerText = null
-                lastSubmittedCode?.let { code ->
-                    val currentSsid = ProviderCardStore.resolveCurrentWifiSsid(context)
-                        .ifBlank { CardDispatchCoordinator.detectedNetworkName.value }
-                        .ifBlank { networkName }
-                    ProviderCardStore.saveLastCardForSsid(context, currentSsid, code)
-                    CardDispatchCoordinator.markPortalLoginSuccess(context, code)
+                val confirmedCode = (submittedCardCode ?: lastSubmittedCode)?.trim()
+                if (!confirmedCode.isNullOrBlank() && !savedSuccessForCurrentSubmission) {
+                    savedSuccessForCurrentSubmission = true
+                    val confirmedSsid = LastCardByProviderStore.resolveBestNetworkSsid(
+                        context.applicationContext,
+                        submittedNetworkName,
+                        LastCardByProviderStore.resolveCurrentWifiSsid(context.applicationContext),
+                        CardDispatchCoordinator.detectedNetworkName.value,
+                        networkName
+                    )
+                    if (confirmedSsid.isNotBlank()) {
+                        LastCardByProviderStore.saveSuccessfulCard(
+                            context = context.applicationContext,
+                            ssid = confirmedSsid,
+                            cardCode = confirmedCode
+                        )
+                    }
+                    CardDispatchCoordinator.markPortalLoginSuccess(
+                        context = context.applicationContext,
+                        code = confirmedCode,
+                        confirmedNetworkName = confirmedSsid
+                    )
                 }
                 // Stop floating bubble once connected to balance/status page
                 context.stopService(Intent(context, OverlayBubbleService::class.java))
@@ -354,6 +373,14 @@ private fun PortalBrowserScreen(
             if (filled) {
                 pendingInjectionCode = null
                 lastSubmittedCode = code
+                submittedCardCode = code
+                submittedNetworkName = LastCardByProviderStore.resolveBestNetworkSsid(
+                    context.applicationContext,
+                    LastCardByProviderStore.resolveCurrentWifiSsid(context.applicationContext),
+                    CardDispatchCoordinator.detectedNetworkName.value,
+                    networkName
+                )
+                savedSuccessForCurrentSubmission = false
                 portalErrorDetected = false
                 if (submitted) {
                     hasSubmittedCode = true

@@ -8,7 +8,7 @@ import android.provider.Settings
 import android.widget.Toast
 import com.example.KartiApplication
 import com.example.PortalBrowserActivity
-import com.example.data.local.ProviderCardStore
+import com.example.data.local.LastCardByProviderStore
 import com.example.utils.PermissionHelper
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -115,20 +115,27 @@ object CardDispatchCoordinator {
     ) {
         val cleanCode = code.trim()
         if (cleanCode.isBlank()) return
-        val network = _detectedNetworkName.value
+        val appContext = context.applicationContext
+        val network = LastCardByProviderStore.resolveBestNetworkSsid(
+            appContext,
+            _detectedNetworkName.value
+        )
+        if (network.isNotBlank() && network != _detectedNetworkName.value) {
+            updateDetectedNetwork(appContext, network)
+        }
         _silentLoginState.value = SilentLoginState.Connecting(cleanCode, network)
         saveScannedCardToHistory(
-            context = context,
+            context = appContext,
             code = cleanCode,
             confidence = confidence,
             submitted = false
         )
-        val serviceIntent = Intent(context, SilentPortalLoginService::class.java).apply {
+        val serviceIntent = Intent(appContext, SilentPortalLoginService::class.java).apply {
             putExtra(SilentPortalLoginService.EXTRA_CARD_CODE, cleanCode)
             putExtra(SilentPortalLoginService.EXTRA_NETWORK_NAME, network)
         }
         runCatching {
-            ContextCompat.startForegroundService(context, serviceIntent)
+            ContextCompat.startForegroundService(appContext, serviceIntent)
         }.onFailure {
             _silentLoginState.value = SilentLoginState.Error(
                 code = cleanCode,
@@ -138,11 +145,12 @@ object CardDispatchCoordinator {
     }
 
     fun updateDetectedNetwork(context: Context, networkName: String) {
-        if (networkName.isBlank()) return
-        _detectedNetworkName.value = networkName.trim()
+        val cleaned = LastCardByProviderStore.cleanRawSsid(networkName)
+        if (cleaned.isBlank()) return
+        _detectedNetworkName.value = cleaned
         val app = context.applicationContext as? KartiApplication ?: return
         scope.launch {
-            app.settingsDataStore.setLastNetworkName(networkName.trim())
+            app.settingsDataStore.setLastNetworkName(cleaned)
         }
     }
 
@@ -156,10 +164,20 @@ object CardDispatchCoordinator {
         lastAutoCopiedCode = null
         _pendingCardCode.value = cleanCode
         val app = context.applicationContext as? KartiApplication
+        val liveSsid = LastCardByProviderStore.resolveCurrentWifiSsid(context)
+        val detectedSnapshot = _detectedNetworkName.value
 
         scope.launch {
             val settings = app?.settingsDataStore?.settingsFlow?.first()
-            val network = _detectedNetworkName.value.ifBlank { settings?.lastNetworkName.orEmpty() }
+            val network = LastCardByProviderStore.resolveBestNetworkSsid(
+                context.applicationContext,
+                liveSsid,
+                detectedSnapshot,
+                settings?.lastNetworkName
+            )
+            if (network.isNotBlank() && network != _detectedNetworkName.value) {
+                updateDetectedNetwork(context.applicationContext, network)
+            }
             if (saveToHistory && (settings?.saveHistoryEnabled != false)) {
                 app?.cardHistoryRepository?.saveScannedCard(
                     cardCode = cleanCode,
@@ -184,28 +202,41 @@ object CardDispatchCoordinator {
         PortalAccessibilityService.requestAutoFill(cleanCode)
     }
 
-    fun markPortalLoginSuccess(context: Context, code: String) {
+    fun markPortalLoginSuccess(
+        context: Context,
+        code: String,
+        confirmedNetworkName: String = ""
+    ) {
         val cleanCode = code.trim()
-        val app = context.applicationContext as? KartiApplication
-        val liveSsid = ProviderCardStore.resolveCurrentWifiSsid(context)
-        val network = liveSsid.ifBlank { _detectedNetworkName.value }
-        if (liveSsid.isNotBlank() && liveSsid != _detectedNetworkName.value) {
-            updateDetectedNetwork(context, liveSsid)
+        if (cleanCode.isBlank()) return
+        val appContext = context.applicationContext
+        val app = appContext as? KartiApplication
+        val resolvedNetwork = LastCardByProviderStore.resolveBestNetworkSsid(
+            appContext,
+            confirmedNetworkName,
+            _detectedNetworkName.value
+        )
+        if (resolvedNetwork.isNotBlank() && resolvedNetwork != _detectedNetworkName.value) {
+            updateDetectedNetwork(appContext, resolvedNetwork)
         }
+        if (resolvedNetwork.isNotBlank()) {
+            LastCardByProviderStore.saveSuccessfulCard(appContext, resolvedNetwork, cleanCode)
+        }
+
         _pendingCardCode.value = null
-        _autoFillStatus.value = AutoFillStatus.FilledAndSubmitted(cleanCode, network)
+        _autoFillStatus.value = AutoFillStatus.FilledAndSubmitted(cleanCode, resolvedNetwork)
         scope.launch {
-            val storedLastNetwork = if (network.isBlank()) {
-                app?.settingsDataStore?.settingsFlow?.first()?.lastNetworkName.orEmpty()
+            val finalNetwork = if (resolvedNetwork.isNotBlank()) {
+                resolvedNetwork
             } else {
-                network
+                LastCardByProviderStore.cleanRawSsid(
+                    app?.settingsDataStore?.settingsFlow?.first()?.lastNetworkName
+                )
             }
-            ProviderCardStore.recordSuccessfulLogin(
-                context = context,
-                code = cleanCode,
-                fallbackNetworkName = storedLastNetwork
-            )
-            app?.cardHistoryRepository?.markSubmitted(cleanCode)
+            if (finalNetwork.isNotBlank()) {
+                LastCardByProviderStore.saveSuccessfulCard(appContext, finalNetwork, cleanCode)
+            }
+            app?.cardHistoryRepository?.markSubmitted(cleanCode, finalNetwork)
         }
     }
 
@@ -216,10 +247,21 @@ object CardDispatchCoordinator {
         submitted: Boolean
     ) {
         val cleanCode = code.trim()
-        val app = context.applicationContext as? KartiApplication ?: return
+        val appContext = context.applicationContext
+        val app = appContext as? KartiApplication ?: return
+        val liveSsid = LastCardByProviderStore.resolveCurrentWifiSsid(appContext)
+        val detectedSnapshot = _detectedNetworkName.value
         scope.launch {
             val settings = app.settingsDataStore.settingsFlow.first()
-            val network = _detectedNetworkName.value.ifBlank { settings.lastNetworkName }
+            val network = LastCardByProviderStore.resolveBestNetworkSsid(
+                appContext,
+                liveSsid,
+                detectedSnapshot,
+                settings.lastNetworkName
+            )
+            if (network.isNotBlank() && network != _detectedNetworkName.value) {
+                updateDetectedNetwork(appContext, network)
+            }
             if (settings.saveHistoryEnabled) {
                 app.cardHistoryRepository.saveScannedCard(
                     cardCode = cleanCode,

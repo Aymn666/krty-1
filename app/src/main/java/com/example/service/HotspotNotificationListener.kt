@@ -149,14 +149,47 @@ class HotspotNotificationListener : NotificationListenerService() {
     }
 
     private fun extractNetworkName(title: String, text: String, bigText: String): String {
+        val prefixes = listOf(
+            "سجّل الدخول إلى ",
+            "سجل الدخول إلى ",
+            "تسجيل الدخول إلى ",
+            "دخول إلى ",
+            "sign in to wi-fi network",
+            "sign in to "
+        )
+        val genericIgnored = listOf(
+            "شبكة wi-fi",
+            "wi-fi network",
+            "captive portal",
+            "اضغط هنا",
+            "اضغط ل",
+            "انقر هنا",
+            "انقر ل",
+            "tap to sign in"
+        )
         val candidates = listOf(text, bigText, title)
         for (raw in candidates) {
-            val trimmed = raw.trim()
-            if (trimmed.isNotBlank() &&
-                !trimmed.contains("تسجيل الدخول إلى شبكة", ignoreCase = true) &&
-                !trimmed.contains("sign in to wi-fi", ignoreCase = true)
+            var candidate = raw.trim()
+            if (candidate.isBlank()) continue
+
+            val low = candidate.lowercase()
+            if (genericIgnored.any { low.contains(it) }) continue
+
+            for (prefix in prefixes) {
+                if (candidate.startsWith(prefix, ignoreCase = true)) {
+                    candidate = candidate.substring(prefix.length).trim()
+                    break
+                }
+            }
+
+            val clean = candidate.trim()
+            val cleanLow = clean.lowercase()
+            if (clean.isNotBlank() &&
+                !genericIgnored.any { cleanLow == it || cleanLow.contains(it) } &&
+                cleanLow != "wi-fi" &&
+                cleanLow != "wifi"
             ) {
-                return trimmed.take(40)
+                return clean.take(40)
             }
         }
         return ""

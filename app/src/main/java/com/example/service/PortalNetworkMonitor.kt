@@ -11,6 +11,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import androidx.core.content.ContextCompat
+import com.example.data.local.LastCardByProviderStore
 import com.example.utils.PermissionHelper
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -87,18 +88,36 @@ object PortalNetworkMonitor {
             val thread = HandlerThread("KartiPortalNetThread").apply { start() }
             val handler = Handler(thread.looper)
 
-            val callback = object : ConnectivityManager.NetworkCallback() {
-                override fun onCapabilitiesChanged(
-                    network: Network,
-                    networkCapabilities: NetworkCapabilities
-                ) {
-                    handleWifiCapabilitiesOnBackground(appContext, network, networkCapabilities)
-                }
+            val callback = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                object : ConnectivityManager.NetworkCallback(FLAG_INCLUDE_LOCATION_INFO) {
+                    override fun onCapabilitiesChanged(
+                        network: Network,
+                        networkCapabilities: NetworkCapabilities
+                    ) {
+                        handleWifiCapabilitiesOnBackground(appContext, network, networkCapabilities)
+                    }
 
-                override fun onLost(network: Network) {
-                    if (lastPortalNetworkId == network.networkHandle) {
-                        lastPortalNetworkId = -1L
-                        userDismissedTimestampMs = 0L
+                    override fun onLost(network: Network) {
+                        if (lastPortalNetworkId == network.networkHandle) {
+                            lastPortalNetworkId = -1L
+                            userDismissedTimestampMs = 0L
+                        }
+                    }
+                }
+            } else {
+                object : ConnectivityManager.NetworkCallback() {
+                    override fun onCapabilitiesChanged(
+                        network: Network,
+                        networkCapabilities: NetworkCapabilities
+                    ) {
+                        handleWifiCapabilitiesOnBackground(appContext, network, networkCapabilities)
+                    }
+
+                    override fun onLost(network: Network) {
+                        if (lastPortalNetworkId == network.networkHandle) {
+                            lastPortalNetworkId = -1L
+                            userDismissedTimestampMs = 0L
+                        }
                     }
                 }
             }
@@ -207,12 +226,6 @@ object PortalNetworkMonitor {
     private fun extractPassiveSsid(caps: NetworkCapabilities): String {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return ""
         val wifiInfo = caps.transportInfo as? WifiInfo ?: return ""
-        val raw = wifiInfo.ssid?.trim().orEmpty()
-        if (raw.isBlank() || raw.equals("<unknown ssid>", ignoreCase = true)) return ""
-        return if (raw.length >= 2 && raw.startsWith("\"") && raw.endsWith("\"")) {
-            raw.substring(1, raw.length - 1).trim()
-        } else {
-            raw
-        }
+        return LastCardByProviderStore.cleanRawSsid(wifiInfo.ssid)
     }
 }

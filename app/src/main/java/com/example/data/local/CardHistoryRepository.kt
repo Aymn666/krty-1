@@ -24,8 +24,15 @@ class CardHistoryRepository(
         )
     }
 
-    suspend fun markSubmitted(cardCode: String) {
-        dao.markCardSubmitted(cardCode)
+    suspend fun getSubmittedCardsOrdered(): List<CardScanEntity> = dao.getSubmittedCardsOrdered()
+
+    suspend fun markSubmitted(cardCode: String, networkName: String = "") {
+        val cleanNet = LastCardByProviderStore.cleanRawSsid(networkName)
+        if (cleanNet.isNotBlank()) {
+            dao.markCardSubmittedWithNetwork(cardCode, cleanNet)
+        } else {
+            dao.markCardSubmitted(cardCode)
+        }
     }
 
     suspend fun deleteCard(id: Long) {

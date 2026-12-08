@@ -51,7 +51,7 @@ import androidx.savedstate.setViewTreeSavedStateRegistryOwner
 import com.example.KartiApplication
 import com.example.MainActivity
 import com.example.R
-import com.example.data.local.ProviderCardStore
+import com.example.data.local.LastCardByProviderStore
 import com.example.ui.components.SilentLoginStatusPill
 import com.example.ui.theme.KartiTheme
 import com.example.utils.PermissionHelper
@@ -129,7 +129,22 @@ class SilentPortalLoginService :
 
         val networkExtra = intent?.getStringExtra(EXTRA_NETWORK_NAME).orEmpty()
         activeCode = code
-        activeNetworkName = networkExtra.ifBlank { CardDispatchCoordinator.detectedNetworkName.value }
+        activeNetworkName = LastCardByProviderStore.resolveBestNetworkSsid(
+            applicationContext,
+            networkExtra,
+            CardDispatchCoordinator.detectedNetworkName.value
+        )
+        if (activeNetworkName.isBlank()) {
+            lifecycleScope.launch {
+                val app = applicationContext as? KartiApplication ?: return@launch
+                val savedNet = LastCardByProviderStore.cleanRawSsid(
+                    app.settingsDataStore.settingsFlow.first().lastNetworkName
+                )
+                if (savedNet.isNotBlank() && activeNetworkName.isBlank()) {
+                    activeNetworkName = savedNet
+                }
+            }
+        }
 
         startLoginAttempt()
         return START_NOT_STICKY
@@ -684,15 +699,29 @@ class SilentPortalLoginService :
             "✅ تم الاتصال بالشبكة بنجاح"
         }
 
-        val currentSsid = ProviderCardStore.resolveCurrentWifiSsid(this)
-            .ifBlank { CardDispatchCoordinator.detectedNetworkName.value }
-            .ifBlank { activeNetworkName }
-        ProviderCardStore.saveLastCardForSsid(this, currentSsid, activeCode)
-        CardDispatchCoordinator.markPortalLoginSuccess(this, activeCode)
+        val fixedCode = activeCode.trim()
+        val fixedSsid = LastCardByProviderStore.resolveBestNetworkSsid(
+            applicationContext,
+            LastCardByProviderStore.resolveCurrentWifiSsid(applicationContext),
+            CardDispatchCoordinator.detectedNetworkName.value,
+            activeNetworkName
+        )
+        if (fixedSsid.isNotBlank()) {
+            LastCardByProviderStore.saveSuccessfulCard(
+                context = applicationContext,
+                ssid = fixedSsid,
+                cardCode = fixedCode
+            )
+        }
+        CardDispatchCoordinator.markPortalLoginSuccess(
+            context = applicationContext,
+            code = fixedCode,
+            confirmedNetworkName = fixedSsid
+        )
         CardDispatchCoordinator.updateSilentLoginState(
             SilentLoginState.Success(
-                code = activeCode,
-                networkName = activeNetworkName,
+                code = fixedCode,
+                networkName = fixedSsid.ifBlank { activeNetworkName },
                 balanceText = balanceText,
                 timeLeftText = timeLeftText,
                 statusDetails = statusDetails
@@ -708,11 +737,26 @@ class SilentPortalLoginService :
 
         lifecycleScope.launch {
             val app = applicationContext as? KartiApplication
+            val resolvedForPersist = if (fixedSsid.isNotBlank()) {
+                fixedSsid
+            } else {
+                val storedNet = LastCardByProviderStore.cleanRawSsid(
+                    app?.settingsDataStore?.settingsFlow?.first()?.lastNetworkName
+                )
+                if (storedNet.isNotBlank()) {
+                    LastCardByProviderStore.saveSuccessfulCard(
+                        context = applicationContext,
+                        ssid = storedNet,
+                        cardCode = fixedCode
+                    )
+                }
+                storedNet
+            }
             app?.settingsDataStore?.saveLastBalanceInfo(
                 balanceText = balanceText,
                 timeLeftText = timeLeftText,
-                networkName = activeNetworkName,
-                cardCode = activeCode
+                networkName = resolvedForPersist.ifBlank { activeNetworkName },
+                cardCode = fixedCode
             )
             val vibrate = app?.settingsDataStore?.settingsFlow?.first()?.vibrationEnabled ?: true
             if (vibrate) {
