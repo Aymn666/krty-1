@@ -54,6 +54,7 @@ import com.example.R
 import com.example.data.local.LastCardByProviderStore
 import com.example.data.local.PortalSaveVerificationInput
 import com.example.data.local.SaveLastCardOutcome
+import com.example.session.LoginFailureReason
 import com.example.session.NetworkIdentityNormalizer
 import com.example.session.diagnostics.LastCardDiagnosticStore
 import com.example.session.diagnostics.LastCardIdentitySource
@@ -125,6 +126,12 @@ class SilentPortalLoginService :
     private var hasStartedVerificationReload = false
     private var reloadFinishedSignal: CompletableDeferred<String>? = null
     private var isTerminalState = false
+    private var currentShadowHandle: SilentLoginAttemptShadowBridge.ShadowAttemptHandle? = null
+    private var lastObservedInternetCheckPassed: Boolean? = null
+    private var lastObservedHasStatusDom: Boolean = false
+    private var lastObservedHasLogoutControl: Boolean = false
+    private var lastObservedHasBalanceData: Boolean = false
+    private var lastObservedIsKnownSuccessUrl: Boolean = false
 
     private var reloadFlowJob: Job? = null
     private var retryInjectJob: Job? = null
@@ -157,6 +164,14 @@ class SilentPortalLoginService :
         currentAttemptSnapshot = frozenAttempt
         activeCode = frozenAttempt.fixedCardCode
         activeNetworkName = frozenAttempt.fixedSsid
+        currentShadowHandle = SilentLoginAttemptShadowBridge.onAttemptStarted(
+            context = applicationContext,
+            serviceAttemptSeq = attemptId,
+            cardCode = frozenAttempt.fixedCardCode,
+            fixedSsid = frozenAttempt.fixedSsid,
+            fixedProviderKey = frozenAttempt.fixedProviderKey,
+            portalUrlOrHost = frozenAttempt.portalHostEvidence
+        )
 
         startLoginAttempt()
         return START_NOT_STICKY
@@ -181,6 +196,11 @@ class SilentPortalLoginService :
         isVerificationReloading = false
         hasStartedVerificationReload = false
         isTerminalState = false
+        lastObservedInternetCheckPassed = null
+        lastObservedHasStatusDom = false
+        lastObservedHasLogoutControl = false
+        lastObservedHasBalanceData = false
+        lastObservedIsKnownSuccessUrl = false
 
         CardDispatchCoordinator.updateSilentLoginState(
             SilentLoginState.Connecting(
@@ -195,8 +215,18 @@ class SilentPortalLoginService :
         ensureStatusPillOverlay()
         setupHiddenWebView()
 
+        val cbSeq = attemptSeq
+        val cbHandle = currentShadowHandle
         timeoutJob = lifecycleScope.launch {
             delay(LOGIN_TIMEOUT_MS)
+            if (cbSeq != attemptSeq) {
+                SilentLoginAttemptShadowBridge.onStaleCallbackObserved(
+                    context = applicationContext,
+                    handle = cbHandle,
+                    stage = "timeout"
+                )
+                return@launch
+            }
             if (!isTerminalState) {
                 CardDispatchCoordinator.copyToClipboard(
                     this@SilentPortalLoginService,
@@ -204,7 +234,8 @@ class SilentPortalLoginService :
                     showToast = false
                 )
                 handleError(
-                    "⚠️ لم يتم تسجيل الدخول، يرجى التحقق من الكرت أو الشبكة"
+                    "⚠️ لم يتم تسجيل الدخول، يرجى التحقق من الكرت أو الشبكة",
+                    LoginFailureReason.TIMEOUT
                 )
             }
         }
@@ -256,6 +287,14 @@ class SilentPortalLoginService :
                             SilentLoginStatusPill(
                                 state = state,
                                 onOpenPortal = {
+                                    SilentLoginAttemptShadowBridge.onNeedsUserActionObserved(
+                                        context = applicationContext,
+                                        handle = currentShadowHandle,
+                                        currentServiceAttemptSeq = attemptSeq,
+                                        reason = LoginFailureReason.UNKNOWN,
+                                        userMessage = "فتح المستخدم بوابة الدخول يدوياً",
+                                        portalUrlOrHost = currentUrl
+                                    )
                                     CardDispatchCoordinator.clearSilentLoginState()
                                     CardDispatchCoordinator.openInAppPortal(
                                         context = this@SilentPortalLoginService,
@@ -266,6 +305,12 @@ class SilentPortalLoginService :
                                     stopSelf()
                                 },
                                 onDismiss = {
+                                    SilentLoginAttemptShadowBridge.onCancelledObserved(
+                                        context = applicationContext,
+                                        handle = currentShadowHandle,
+                                        currentServiceAttemptSeq = attemptSeq,
+                                        cancelReason = "user_dismissed_pill"
+                                    )
                                     CardDispatchCoordinator.clearSilentLoginState()
                                     stopSelf()
                                 }
@@ -297,6 +342,8 @@ class SilentPortalLoginService :
 
         val startUrl = WifiPortalHelper.resolvePortalStartUrl(this)
         currentUrl = startUrl
+        val wvSeq = attemptSeq
+        val wvHandle = currentShadowHandle
         val density = resources.displayMetrics.density
         val viewportWidthPx = (390 * density).toInt().coerceAtLeast(720)
         val viewportHeightPx = (640 * density).toInt().coerceAtLeast(1080)
@@ -383,11 +430,26 @@ class SilentPortalLoginService :
 
                 override fun onPageFinished(view: WebView?, url: String?) {
                     super.onPageFinished(view, url)
+                    if (wvSeq != attemptSeq) {
+                        SilentLoginAttemptShadowBridge.onStaleCallbackObserved(
+                            context = applicationContext,
+                            handle = wvHandle,
+                            stage = "page_finished"
+                        )
+                        return
+                    }
                     isPageLoading = false
                     if (!url.isNullOrBlank()) {
                         currentUrl = url
                     }
-                    if (isTerminalState) return
+                    if (isTerminalState) {
+                        SilentLoginAttemptShadowBridge.onTerminalCallbackIgnored(
+                            context = applicationContext,
+                            handle = wvHandle,
+                            stage = "page_finished"
+                        )
+                        return
+                    }
 
                     if (isVerificationReloading) {
                         if (hasStartedVerificationReload) {
@@ -410,7 +472,23 @@ class SilentPortalLoginService :
                     error: WebResourceError?
                 ) {
                     super.onReceivedError(view, request, error)
-                    if (request?.isForMainFrame == true && !isTerminalState) {
+                    if (request?.isForMainFrame == true) {
+                        if (wvSeq != attemptSeq) {
+                            SilentLoginAttemptShadowBridge.onStaleCallbackObserved(
+                                context = applicationContext,
+                                handle = wvHandle,
+                                stage = "received_error"
+                            )
+                            return
+                        }
+                        if (isTerminalState) {
+                            SilentLoginAttemptShadowBridge.onTerminalCallbackIgnored(
+                                context = applicationContext,
+                                handle = wvHandle,
+                                stage = "received_error"
+                            )
+                            return
+                        }
                         if (isVerificationReloading) {
                             reloadFinishedSignal?.complete(view?.url.orEmpty())
                             return
@@ -418,6 +496,12 @@ class SilentPortalLoginService :
                         if (!usedProbeFallback) {
                             usedProbeFallback = true
                             WifiPortalHelper.bindToWifiNetwork(this@SilentPortalLoginService)
+                            SilentLoginAttemptShadowBridge.onLoadingPortal(
+                                context = applicationContext,
+                                handle = wvHandle,
+                                currentServiceAttemptSeq = attemptSeq,
+                                portalUrlOrHost = WifiPortalHelper.CAPTIVE_PROBE_URL
+                            )
                             view?.loadUrl(WifiPortalHelper.CAPTIVE_PROBE_URL)
                         } else {
                             CardDispatchCoordinator.copyToClipboard(
@@ -425,7 +509,10 @@ class SilentPortalLoginService :
                                 activeCode,
                                 showToast = false
                             )
-                            handleError("تعذر الوصول لبوابة الشبكة — تم نسخ الكود ($activeCode)")
+                            handleError(
+                                "تعذر الوصول لبوابة الشبكة — تم نسخ الكود ($activeCode)",
+                                LoginFailureReason.PORTAL_UNREACHABLE
+                            )
                         }
                     }
                 }
@@ -470,6 +557,12 @@ class SilentPortalLoginService :
             wv.layout(0, 0, viewportWidthPx, viewportHeightPx)
         }
 
+        SilentLoginAttemptShadowBridge.onLoadingPortal(
+            context = applicationContext,
+            handle = wvHandle,
+            currentServiceAttemptSeq = attemptSeq,
+            portalUrlOrHost = startUrl
+        )
         wv.loadUrl(startUrl)
     }
 
@@ -498,27 +591,70 @@ class SilentPortalLoginService :
         currentAttemptSnapshot = refreshedBeforeSubmit
         activeNetworkName = refreshedBeforeSubmit.fixedSsid
 
+        val cbSeq = refreshedBeforeSubmit.attemptId
+        val cbHandle = currentShadowHandle
         val script = WifiPortalHelper.buildAutoFillAndSubmitScript(
             code = refreshedBeforeSubmit.fixedCardCode,
             autoClick = true
         )
         wv.evaluateJavascript(script) { raw ->
-            if (isTerminalState || hasSubmittedCode) return@evaluateJavascript
+            if (cbSeq != attemptSeq) {
+                SilentLoginAttemptShadowBridge.onStaleCallbackObserved(
+                    context = applicationContext,
+                    handle = cbHandle,
+                    stage = "inject_js"
+                )
+                return@evaluateJavascript
+            }
+            if (isTerminalState) {
+                SilentLoginAttemptShadowBridge.onTerminalCallbackIgnored(
+                    context = applicationContext,
+                    handle = cbHandle,
+                    stage = "inject_js"
+                )
+                return@evaluateJavascript
+            }
+            if (hasSubmittedCode) return@evaluateJavascript
             val json = parseJsonFromJs(raw) ?: return@evaluateJavascript
             val filled = json.optBoolean("filled", false)
             val submitted = json.optBoolean("submitted", false)
 
             if (filled && submitted) {
+                SilentLoginAttemptShadowBridge.onFormDetectedAndFilled(
+                    context = applicationContext,
+                    handle = cbHandle,
+                    currentServiceAttemptSeq = attemptSeq,
+                    formDetected = true,
+                    codeFilled = true,
+                    portalUrlOrHost = currentUrl
+                )
+                SilentLoginAttemptShadowBridge.onSubmitting(
+                    context = applicationContext,
+                    handle = cbHandle,
+                    currentServiceAttemptSeq = attemptSeq,
+                    portalUrlOrHost = currentUrl
+                )
                 hasSubmittedCode = true
                 startThreeSecondWaitAndForceReload(wv)
             } else if (filled && !submitted) {
+                SilentLoginAttemptShadowBridge.onFormDetectedAndFilled(
+                    context = applicationContext,
+                    handle = cbHandle,
+                    currentServiceAttemptSeq = attemptSeq,
+                    formDetected = true,
+                    codeFilled = true,
+                    portalUrlOrHost = currentUrl
+                )
                 if (!isPageLoading && injectionAttempts >= 3) {
                     CardDispatchCoordinator.copyToClipboard(
                         this@SilentPortalLoginService,
                         activeCode,
                         showToast = false
                     )
-                    handleError("تم تعبئة الكود لكن تعذر الضغط على زر الدخول تلقائياً")
+                    handleError(
+                        "تم تعبئة الكود لكن تعذر الضغط على زر الدخول تلقائياً",
+                        LoginFailureReason.SUBMIT_BUTTON_NOT_FOUND
+                    )
                 } else if (!isPageLoading) {
                     scheduleRetryInject(wv)
                 }
@@ -526,6 +662,14 @@ class SilentPortalLoginService :
                 if (injectionAttempts >= 3) {
                     // Check if the portal already opened a status page directly (e.g. MAC auto-login)
                     lifecycleScope.launch {
+                        if (cbSeq != attemptSeq) {
+                            SilentLoginAttemptShadowBridge.onStaleCallbackObserved(
+                                context = applicationContext,
+                                handle = cbHandle,
+                                stage = "mac_check"
+                            )
+                            return@launch
+                        }
                         val snap = evaluateInspectorOnce(wv)
                         val bodySnippet = evaluateVisibleBodySnippet(wv)
                         val macDecision = if (snap != null) {
@@ -552,15 +696,42 @@ class SilentPortalLoginService :
                                 )
                             )
                         } else null
-                        if (macDecision?.shouldSave == true && !isTerminalState) {
+                        if (cbSeq != attemptSeq) {
+                            SilentLoginAttemptShadowBridge.onStaleCallbackObserved(
+                                context = applicationContext,
+                                handle = cbHandle,
+                                stage = "mac_check_post"
+                            )
+                            return@launch
+                        }
+                        if (isTerminalState) {
+                            SilentLoginAttemptShadowBridge.onTerminalCallbackIgnored(
+                                context = applicationContext,
+                                handle = cbHandle,
+                                stage = "mac_check_post"
+                            )
+                            return@launch
+                        }
+                        if (macDecision?.shouldSave == true) {
+                            SilentLoginAttemptShadowBridge.onVerifying(
+                                context = applicationContext,
+                                handle = cbHandle,
+                                currentServiceAttemptSeq = attemptSeq,
+                                movedAwayFromLogin = !(snap?.optBoolean("hasLoginInput", true) ?: true),
+                                internetCheckPassed = null,
+                                portalUrlOrHost = snap?.optString("url", currentUrl)
+                            )
                             verifyPostReloadState(wv, null)
-                        } else if (!isTerminalState) {
+                        } else {
                             CardDispatchCoordinator.copyToClipboard(
                                 this@SilentPortalLoginService,
                                 activeCode,
                                 showToast = false
                             )
-                            handleError("لم يُعثر على حقل الكرت في البوابة — تم نسخ الكود ($activeCode)")
+                            handleError(
+                                "لم يُعثر على حقل الكرت في البوابة — تم نسخ الكود ($activeCode)",
+                                LoginFailureReason.FORM_NOT_FOUND
+                            )
                         }
                     }
                 } else {
@@ -572,8 +743,18 @@ class SilentPortalLoginService :
 
     private fun scheduleRetryInject(wv: WebView) {
         retryInjectJob?.cancel()
+        val cbSeq = attemptSeq
+        val cbHandle = currentShadowHandle
         retryInjectJob = lifecycleScope.launch {
             delay(350L)
+            if (cbSeq != attemptSeq) {
+                SilentLoginAttemptShadowBridge.onStaleCallbackObserved(
+                    context = applicationContext,
+                    handle = cbHandle,
+                    stage = "retry_inject"
+                )
+                return@launch
+            }
             if (!isTerminalState && !hasSubmittedCode && !isPageLoading) {
                 tryInjectSilentCode(wv)
             }
@@ -590,15 +771,41 @@ class SilentPortalLoginService :
      */
     private fun startThreeSecondWaitAndForceReload(wv: WebView) {
         reloadFlowJob?.cancel()
+        val cbSeq = attemptSeq
+        val cbHandle = currentShadowHandle
         reloadFlowJob = lifecycleScope.launch {
             delay(POST_SUBMIT_WAIT_MS)
+            if (cbSeq != attemptSeq) {
+                SilentLoginAttemptShadowBridge.onStaleCallbackObserved(
+                    context = applicationContext,
+                    handle = cbHandle,
+                    stage = "post_submit_wait"
+                )
+                return@launch
+            }
             if (isTerminalState) return@launch
 
             val preReloadSnapshot = evaluateInspectorOnce(wv)
+            if (cbSeq != attemptSeq) {
+                SilentLoginAttemptShadowBridge.onStaleCallbackObserved(
+                    context = applicationContext,
+                    handle = cbHandle,
+                    stage = "pre_reload_inspector"
+                )
+                return@launch
+            }
             if (isTerminalState) return@launch
 
             isVerificationReloading = true
             hasStartedVerificationReload = false
+            SilentLoginAttemptShadowBridge.onVerifying(
+                context = applicationContext,
+                handle = cbHandle,
+                currentServiceAttemptSeq = attemptSeq,
+                movedAwayFromLogin = false,
+                internetCheckPassed = null,
+                portalUrlOrHost = currentUrl
+            )
             CardDispatchCoordinator.updateSilentLoginState(
                 SilentLoginState.Connecting(
                     code = activeCode,
@@ -627,6 +834,14 @@ class SilentPortalLoginService :
             }
             wv.settings.cacheMode = WebSettings.LOAD_DEFAULT
             delay(POST_RELOAD_SETTLE_MS)
+            if (cbSeq != attemptSeq) {
+                SilentLoginAttemptShadowBridge.onStaleCallbackObserved(
+                    context = applicationContext,
+                    handle = cbHandle,
+                    stage = "post_reload_settle"
+                )
+                return@launch
+            }
             if (isTerminalState) return@launch
 
             verifyPostReloadState(wv, preReloadSnapshot)
@@ -688,6 +903,13 @@ class SilentPortalLoginService :
         val remainingTimeRaw = json?.optString("remainingTimeRaw", "")?.trim().orEmpty()
         val balanceText = WifiPortalHelper.formatExtractedBalance(remainingBalanceRaw)
         val timeLeftText = WifiPortalHelper.formatExtractedTimeLeft(remainingTimeRaw)
+        val isKnownStatusUrl = WifiPortalHelper.isBalanceOrStatusUrl(pageUrl)
+        val hasStatusDom = !hasLoginInput && !hasErrorKeywords &&
+            (hasLogoutButton || hasBalanceKeywords || statusDetails.isNotBlank())
+        lastObservedHasLogoutControl = hasLogoutButton
+        lastObservedHasBalanceData = balanceText.isNotBlank() || timeLeftText.isNotBlank() || hasBalanceKeywords
+        lastObservedIsKnownSuccessUrl = isKnownStatusUrl
+        lastObservedHasStatusDom = hasStatusDom
 
         val preReloadError = if (preReloadJson != null && !preReloadJson.optBoolean("hasLogoutButton", false)) {
             preReloadJson.optString("errorMessage", "").trim()
@@ -709,7 +931,7 @@ class SilentPortalLoginService :
                 hasBalanceKeywords = hasBalanceKeywords,
                 balanceText = balanceText,
                 timeLeftText = timeLeftText,
-                isKnownSuccessUrl = WifiPortalHelper.isBalanceOrStatusUrl(pageUrl),
+                isKnownSuccessUrl = isKnownStatusUrl,
                 hasVerifiedInternetAccess = false
             )
         )
@@ -732,6 +954,7 @@ class SilentPortalLoginService :
             initialDecision.rejectedReason != LastCardSaveRejectedReason.LOGIN_INPUT_STILL_VISIBLE
         ) {
             val realInternetConfirmed = WifiPortalHelper.checkRealInternetAccess(this)
+            lastObservedInternetCheckPassed = realInternetConfirmed
             if (isTerminalState) return
             val probeDecision = LastCardByProviderStore.evaluatePortalLoginSuccessForSave(
                 PortalSaveVerificationInput(
@@ -746,7 +969,7 @@ class SilentPortalLoginService :
                     hasBalanceKeywords = hasBalanceKeywords,
                     balanceText = balanceText,
                     timeLeftText = timeLeftText,
-                    isKnownSuccessUrl = WifiPortalHelper.isBalanceOrStatusUrl(pageUrl),
+                    isKnownSuccessUrl = isKnownStatusUrl,
                     hasVerifiedInternetAccess = realInternetConfirmed
                 )
             )
@@ -784,9 +1007,17 @@ class SilentPortalLoginService :
             .ifBlank { capturedJsAlert }
 
         if (literalError.isNotBlank()) {
-            handleError(literalError)
+            handleError(literalError, LoginFailureReason.UNKNOWN)
         } else {
-            handleError("⚠️ لم يتم تسجيل الدخول، يرجى التحقق من الكرت أو الشبكة")
+            val unverifiedReason = if (
+                finalRejectedReason == LastCardSaveRejectedReason.LOGIN_INPUT_STILL_VISIBLE ||
+                finalRejectedReason == LastCardSaveRejectedReason.NO_SUCCESS_EVIDENCE
+            ) {
+                LoginFailureReason.UNVERIFIED_AFTER_SUBMIT
+            } else {
+                LoginFailureReason.UNKNOWN
+            }
+            handleError("⚠️ لم يتم تسجيل الدخول، يرجى التحقق من الكرت أو الشبكة", unverifiedReason)
         }
     }
 
@@ -797,7 +1028,14 @@ class SilentPortalLoginService :
         portalUrl: String = currentUrl,
         successEvidence: LastCardSuccessEvidence = LastCardSuccessEvidence.UNKNOWN
     ) {
-        if (isTerminalState) return
+        if (isTerminalState) {
+            SilentLoginAttemptShadowBridge.onTerminalCallbackIgnored(
+                context = applicationContext,
+                handle = currentShadowHandle,
+                stage = "handle_success"
+            )
+            return
+        }
         isTerminalState = true
         timeoutJob?.cancel()
         reloadFlowJob?.cancel()
@@ -824,6 +1062,28 @@ class SilentPortalLoginService :
         )
         val fixedCode = attempt.fixedCardCode
         val fixedSsid = saveOutcome.ssid.ifBlank { attempt.fixedSsid }
+
+        SilentLoginAttemptShadowBridge.onSuccessObserved(
+            context = applicationContext,
+            handle = currentShadowHandle,
+            currentServiceAttemptSeq = attemptSeq,
+            portalUrlOrHost = portalUrl,
+            balanceText = balanceText,
+            timeLeftText = timeLeftText,
+            statusDetails = statusDetails,
+            hasStatusPageDom = lastObservedHasStatusDom || successEvidence == LastCardSuccessEvidence.STATUS_PAGE,
+            hasLogoutControl = lastObservedHasLogoutControl || successEvidence == LastCardSuccessEvidence.LOGOUT_CONTROL,
+            hasBalanceData = lastObservedHasBalanceData || successEvidence == LastCardSuccessEvidence.BALANCE_DATA,
+            isKnownSuccessUrl = lastObservedIsKnownSuccessUrl || WifiPortalHelper.isBalanceOrStatusUrl(portalUrl),
+            internetCheckPassed = lastObservedInternetCheckPassed ?: if (
+                successEvidence == LastCardSuccessEvidence.INTERNET_ACCESS
+            ) {
+                true
+            } else {
+                null
+            },
+            cardCodeToRedact = fixedCode
+        )
 
         CardDispatchCoordinator.markPortalLoginSuccess(
             context = applicationContext,
@@ -953,12 +1213,33 @@ class SilentPortalLoginService :
         }
     }
 
-    private fun handleError(message: String) {
-        if (isTerminalState) return
+    private fun handleError(
+        message: String,
+        explicitReason: LoginFailureReason = LoginFailureReason.UNKNOWN
+    ) {
+        if (isTerminalState) {
+            SilentLoginAttemptShadowBridge.onTerminalCallbackIgnored(
+                context = applicationContext,
+                handle = currentShadowHandle,
+                stage = "handle_error"
+            )
+            return
+        }
         isTerminalState = true
         timeoutJob?.cancel()
         reloadFlowJob?.cancel()
         retryInjectJob?.cancel()
+
+        SilentLoginAttemptShadowBridge.onFailureObserved(
+            context = applicationContext,
+            handle = currentShadowHandle,
+            currentServiceAttemptSeq = attemptSeq,
+            explicitReason = explicitReason,
+            rawPortalMessage = message,
+            portalUrlOrHost = currentUrl,
+            internetCheckPassed = lastObservedInternetCheckPassed,
+            cardCodeToRedact = activeCode
+        )
 
         CardDispatchCoordinator.updateSilentLoginState(
             SilentLoginState.Error(code = activeCode, message = message)
@@ -1003,6 +1284,12 @@ class SilentPortalLoginService :
     }
 
     override fun onDestroy() {
+        SilentLoginAttemptShadowBridge.onCancelledObserved(
+            context = applicationContext,
+            handle = currentShadowHandle,
+            currentServiceAttemptSeq = attemptSeq,
+            cancelReason = "service_destroyed"
+        )
         timeoutJob?.cancel()
         reloadFlowJob?.cancel()
         retryInjectJob?.cancel()

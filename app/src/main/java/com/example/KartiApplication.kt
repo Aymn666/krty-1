@@ -8,8 +8,10 @@ import com.example.data.local.AppDatabase
 import com.example.data.local.CardHistoryRepository
 import com.example.data.local.SettingsDataStore
 import com.example.service.PortalNetworkMonitor
+import com.example.session.LoginAttemptManager
 import com.example.session.NetworkSessionRepository
 import com.example.session.diagnostics.NetworkSessionShadowDiagnosticStore
+import com.example.session.diagnostics.SilentLoginShadowDiagnosticStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -31,6 +33,12 @@ class KartiApplication : Application() {
     }
     val shadowDiagnosticStore: NetworkSessionShadowDiagnosticStore by lazy {
         NetworkSessionShadowDiagnosticStore.create(applicationContext = this)
+    }
+    val silentLoginShadowDiagnosticStore: SilentLoginShadowDiagnosticStore by lazy {
+        SilentLoginShadowDiagnosticStore.create(applicationContext = this)
+    }
+    val loginAttemptManager: LoginAttemptManager by lazy {
+        LoginAttemptManager()
     }
 
     override fun onCreate() {

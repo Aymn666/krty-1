@@ -33,6 +33,7 @@ import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.NetworkCheck
+import androidx.compose.material.icons.filled.Password
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.Button
@@ -82,6 +83,10 @@ import com.example.session.diagnostics.LastCardSuccessEvidence
 import com.example.session.diagnostics.NetworkSessionShadowDiagnosticEvent
 import com.example.session.diagnostics.NetworkSessionShadowDiagnosticStore
 import com.example.session.diagnostics.ShadowDiagnosticEventType
+import com.example.session.diagnostics.SilentLoginShadowDiagnosticStore
+import com.example.session.diagnostics.SilentLoginShadowEvent
+import com.example.session.diagnostics.SilentLoginShadowEventType
+import com.example.session.diagnostics.SilentLoginShadowSnapshot
 import com.example.ui.theme.AmberWarning
 import com.example.ui.theme.CyanSecondary
 import com.example.ui.theme.DeepNavySurface
@@ -103,7 +108,8 @@ import java.util.Locale
 
 private enum class DiagnosticsTab {
     NETWORK_SESSION,
-    LAST_CARD
+    LAST_CARD,
+    LOGIN_ATTEMPT
 }
 
 @Composable
@@ -115,6 +121,7 @@ fun NetworkSessionDiagnosticsDialog(
     val app = remember(context) { KartiApplication.fromOrNull(context) }
     val sessionRepository = app?.networkSessionRepository
     val diagnosticStore = app?.shadowDiagnosticStore
+    val silentLoginStore = app?.silentLoginShadowDiagnosticStore
     val lastCardDiagStore = remember(context) {
         LastCardDiagnosticStore.getInstance(context.applicationContext)
     }
@@ -124,10 +131,16 @@ fun NetworkSessionDiagnosticsDialog(
 
     val emptySessionFlow = remember { MutableStateFlow(NetworkSession.Disconnected) }
     val emptyEventsFlow = remember { MutableStateFlow<List<NetworkSessionShadowDiagnosticEvent>>(emptyList()) }
+    val emptySilentSnapshotFlow = remember { MutableStateFlow(SilentLoginShadowSnapshot()) }
+    val emptySilentEventsFlow = remember { MutableStateFlow<List<SilentLoginShadowEvent>>(emptyList()) }
 
     val currentSession by (sessionRepository?.currentSession ?: emptySessionFlow)
         .collectAsStateWithLifecycle()
     val events by (diagnosticStore?.events ?: emptyEventsFlow)
+        .collectAsStateWithLifecycle()
+    val silentLoginSnapshot by (silentLoginStore?.snapshot ?: emptySilentSnapshotFlow)
+        .collectAsStateWithLifecycle()
+    val silentLoginEvents by (silentLoginStore?.events ?: emptySilentEventsFlow)
         .collectAsStateWithLifecycle()
     val lastCardSnapshot by lastCardDiagStore.snapshot.collectAsStateWithLifecycle()
     val lastCardEvents by lastCardDiagStore.events.collectAsStateWithLifecycle()
@@ -203,10 +216,10 @@ fun NetworkSessionDiagnosticsDialog(
                         contentAlignment = Alignment.Center
                     ) {
                         Icon(
-                            imageVector = if (selectedTab == DiagnosticsTab.NETWORK_SESSION) {
-                                Icons.Default.NetworkCheck
-                            } else {
-                                Icons.Default.ConfirmationNumber
+                            imageVector = when (selectedTab) {
+                                DiagnosticsTab.NETWORK_SESSION -> Icons.Default.NetworkCheck
+                                DiagnosticsTab.LAST_CARD -> Icons.Default.ConfirmationNumber
+                                DiagnosticsTab.LOGIN_ATTEMPT -> Icons.Default.Password
                             },
                             contentDescription = null,
                             tint = EmeraldPrimary,
@@ -215,10 +228,10 @@ fun NetworkSessionDiagnosticsDialog(
                     }
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = if (selectedTab == DiagnosticsTab.NETWORK_SESSION) {
-                                "تشخيص جلسة الشبكة"
-                            } else {
-                                "تشخيص آخر كرت"
+                            text = when (selectedTab) {
+                                DiagnosticsTab.NETWORK_SESSION -> "تشخيص جلسة الشبكة"
+                                DiagnosticsTab.LAST_CARD -> "تشخيص آخر كرت"
+                                DiagnosticsTab.LOGIN_ATTEMPT -> "تشخيص محاولة الدخول"
                             },
                             fontFamily = ReemKufiFontFamily,
                             fontWeight = FontWeight.Bold,
@@ -239,16 +252,16 @@ fun NetworkSessionDiagnosticsDialog(
                     ) {
                         Icon(
                             imageVector = Icons.Default.Close,
-                            contentDescription = "إغلاق تشخيص جلسة الشبكة",
+                            contentDescription = "إغلاق التشخيص",
                             tint = Color.White
                         )
                     }
                 }
 
-                // Section Tabs: Network Session vs Last Card Diagnostics
+                // Section Tabs: Network Session vs Last Card vs Silent Login Attempt
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     DiagnosticsTabChip(
                         label = "جلسة الشبكة",
@@ -267,6 +280,16 @@ fun NetworkSessionDiagnosticsDialog(
                             refreshTick++
                         }
                     )
+                    DiagnosticsTabChip(
+                        label = "تشخيص محاولة الدخول",
+                        selected = selectedTab == DiagnosticsTab.LOGIN_ATTEMPT,
+                        testTag = "shadow_diag_tab_login_attempt",
+                        modifier = Modifier.weight(1.1f),
+                        onClick = {
+                            selectedTab = DiagnosticsTab.LOGIN_ATTEMPT
+                            refreshTick++
+                        }
+                    )
                 }
 
                 // Action Buttons (2 rows x 2 buttons for clean mobile ergonomics, >= 48dp touch targets)
@@ -280,6 +303,7 @@ fun NetworkSessionDiagnosticsDialog(
                                 coroutineScope.launch {
                                     runCatching {
                                         diagnosticStore?.pruneExpired()
+                                        silentLoginStore?.pruneExpired()
                                         lastCardDiagStore.pruneExpired()
                                         liveLookup = LastCardByProviderStore.loadLastCardForQuickMenu(
                                             context = context.applicationContext,
@@ -305,6 +329,7 @@ fun NetworkSessionDiagnosticsDialog(
                                 val report = buildSafeReport(
                                     store = diagnosticStore,
                                     lastCardStore = lastCardDiagStore,
+                                    silentLoginStore = silentLoginStore,
                                     session = currentSession,
                                     reason = ssidUnavailableReason
                                 )
@@ -334,6 +359,7 @@ fun NetworkSessionDiagnosticsDialog(
                                 val report = buildSafeReport(
                                     store = diagnosticStore,
                                     lastCardStore = lastCardDiagStore,
+                                    silentLoginStore = silentLoginStore,
                                     session = currentSession,
                                     reason = ssidUnavailableReason
                                 )
@@ -352,10 +378,16 @@ fun NetworkSessionDiagnosticsDialog(
                         OutlinedButton(
                             onClick = {
                                 runCatching {
-                                    diagnosticStore?.clear()
-                                    lastCardDiagStore.clear()
-                                    refreshTick++
-                                    Toast.makeText(context, "تم مسح أحداث التشخيص", Toast.LENGTH_SHORT).show()
+                                    if (selectedTab == DiagnosticsTab.LOGIN_ATTEMPT) {
+                                        silentLoginStore?.clear()
+                                        refreshTick++
+                                        Toast.makeText(context, "تم مسح أحداث محاولة الدخول", Toast.LENGTH_SHORT).show()
+                                    } else {
+                                        diagnosticStore?.clear()
+                                        lastCardDiagStore.clear()
+                                        refreshTick++
+                                        Toast.makeText(context, "تم مسح أحداث التشخيص", Toast.LENGTH_SHORT).show()
+                                    }
                                 }
                             },
                             modifier = Modifier
@@ -368,7 +400,16 @@ fun NetworkSessionDiagnosticsDialog(
                         ) {
                             Icon(Icons.Default.DeleteOutline, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(modifier = Modifier.size(6.dp))
-                            Text("مسح الأحداث", fontWeight = FontWeight.SemiBold)
+                            Text(
+                                text = if (selectedTab == DiagnosticsTab.LOGIN_ATTEMPT) {
+                                    "مسح أحداث محاولة الدخول"
+                                } else {
+                                    "مسح الأحداث"
+                                },
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                fontSize = if (selectedTab == DiagnosticsTab.LOGIN_ATTEMPT) 11.sp else 13.sp
+                            )
                         }
                     }
                 }
@@ -381,68 +422,118 @@ fun NetworkSessionDiagnosticsDialog(
                     contentPadding = PaddingValues(bottom = 8.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    if (selectedTab == DiagnosticsTab.NETWORK_SESSION) {
-                        item(key = "snapshot_card") {
-                            CurrentSessionSnapshotCard(
-                                session = currentSession,
-                                ssidUnavailableReason = ssidUnavailableReason
-                            )
-                        }
-
-                        switchDiagnostic?.let { diagReport ->
-                            item(key = "switch_diagnostic_card") {
-                                SwitchDiagnosticSummaryCard(report = diagReport)
-                            }
-                        }
-
-                        item(key = "events_header") {
-                            Text(
-                                text = "سجل أحداث الشبكة (${events.size})",
-                                style = MaterialTheme.typography.titleSmall,
-                                color = CyanSecondary,
-                                modifier = Modifier.padding(top = 4.dp)
-                            )
-                        }
-
-                        if (events.isEmpty()) {
-                            item(key = "empty_events") {
-                                EmptyDiagStateCard(
-                                    message = "لا توجد أحداث شبكة مسجلة بعد. اتصل بشبكة Wi-Fi ذات بوابة تسجيل دخول ثم عد إلى هذه الصفحة."
+                    when (selectedTab) {
+                        DiagnosticsTab.NETWORK_SESSION -> {
+                            item(key = "snapshot_card") {
+                                CurrentSessionSnapshotCard(
+                                    session = currentSession,
+                                    ssidUnavailableReason = ssidUnavailableReason
                                 )
                             }
-                        } else {
-                            val newestFirst = events.asReversed()
-                            items(newestFirst) { event ->
-                                ShadowDiagnosticEventCard(event = event)
+
+                            switchDiagnostic?.let { diagReport ->
+                                item(key = "switch_diagnostic_card") {
+                                    SwitchDiagnosticSummaryCard(report = diagReport)
+                                }
                             }
-                        }
-                    } else {
-                        item(key = "last_card_snapshot_card") {
-                            LastCardDiagnosticSnapshotCard(
-                                liveLookup = liveLookup,
-                                storedSnapshot = lastCardSnapshot
-                            )
-                        }
 
-                        item(key = "last_card_events_header") {
-                            Text(
-                                text = "سجل أحداث آخر كرت (${lastCardEvents.size})",
-                                style = MaterialTheme.typography.titleSmall,
-                                color = CyanSecondary,
-                                modifier = Modifier.padding(top = 4.dp)
-                            )
-                        }
-
-                        if (lastCardEvents.isEmpty()) {
-                            item(key = "empty_last_card_events") {
-                                EmptyDiagStateCard(
-                                    message = "لا توجد أحداث تشخيص لميزة آخر كرت بعد. امسح كرتاً وسجل دخولاً أو افتح القائمة السريعة ثم اضغط تحديث."
+                            item(key = "events_header") {
+                                Text(
+                                    text = "سجل أحداث الشبكة (${events.size})",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = CyanSecondary,
+                                    modifier = Modifier.padding(top = 4.dp)
                                 )
                             }
-                        } else {
-                            val newestFirst = lastCardEvents.asReversed()
-                            items(newestFirst) { event ->
-                                LastCardDiagnosticEventCard(event = event)
+
+                            if (events.isEmpty()) {
+                                item(key = "empty_events") {
+                                    EmptyDiagStateCard(
+                                        message = "لا توجد أحداث شبكة مسجلة بعد. اتصل بشبكة Wi-Fi ذات بوابة تسجيل دخول ثم عد إلى هذه الصفحة."
+                                    )
+                                }
+                            } else {
+                                val newestFirst = events.asReversed()
+                                items(newestFirst) { event ->
+                                    ShadowDiagnosticEventCard(event = event)
+                                }
+                            }
+                        }
+
+                        DiagnosticsTab.LAST_CARD -> {
+                            item(key = "last_card_snapshot_card") {
+                                LastCardDiagnosticSnapshotCard(
+                                    liveLookup = liveLookup,
+                                    storedSnapshot = lastCardSnapshot
+                                )
+                            }
+
+                            item(key = "last_card_events_header") {
+                                Text(
+                                    text = "سجل أحداث آخر كرت (${lastCardEvents.size})",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = CyanSecondary,
+                                    modifier = Modifier.padding(top = 4.dp)
+                                )
+                            }
+
+                            if (lastCardEvents.isEmpty()) {
+                                item(key = "empty_last_card_events") {
+                                    EmptyDiagStateCard(
+                                        message = "لا توجد أحداث تشخيص لميزة آخر كرت بعد. امسح كرتاً وسجل دخولاً أو افتح القائمة السريعة ثم اضغط تحديث."
+                                    )
+                                }
+                            } else {
+                                val newestFirst = lastCardEvents.asReversed()
+                                items(newestFirst) { event ->
+                                    LastCardDiagnosticEventCard(event = event)
+                                }
+                            }
+                        }
+
+                        DiagnosticsTab.LOGIN_ATTEMPT -> {
+                            item(key = "login_attempt_shadow_banner") {
+                                Surface(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .border(1.dp, AmberWarning.copy(alpha = 0.45f), RoundedCornerShape(12.dp)),
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = AmberWarning.copy(alpha = 0.14f)
+                                ) {
+                                    Text(
+                                        text = "هذه البيانات للمراقبة فقط ولا تتحكم حالياً في نتيجة تسجيل الدخول.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = AmberWarning,
+                                        fontWeight = FontWeight.Medium,
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
+                                    )
+                                }
+                            }
+
+                            item(key = "login_attempt_snapshot_card") {
+                                SilentLoginShadowSnapshotCard(snapshot = silentLoginSnapshot)
+                            }
+
+                            item(key = "login_attempt_events_header") {
+                                Text(
+                                    text = "سجل أحداث محاولة الدخول (${silentLoginEvents.size})",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = CyanSecondary,
+                                    modifier = Modifier.padding(top = 4.dp)
+                                )
+                            }
+
+                            if (silentLoginEvents.isEmpty()) {
+                                item(key = "empty_login_attempt_events") {
+                                    EmptyDiagStateCard(
+                                        message = "لا توجد أحداث مسجلة لمحاولات الدخول الصامت بعد. جرّب تسجيلاً صامتاً ثم عد إلى هنا واضغط تحديث."
+                                    )
+                                }
+                            } else {
+                                val newestFirst = silentLoginEvents.asReversed()
+                                items(newestFirst) { event ->
+                                    SilentLoginShadowEventCard(event = event)
+                                }
                             }
                         }
                     }
@@ -474,12 +565,20 @@ private fun DiagnosticsTabChip(
         shape = RoundedCornerShape(12.dp),
         color = if (selected) EmeraldPrimary.copy(alpha = 0.18f) else ElevatedNavyCard
     ) {
-        Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 4.dp)
+        ) {
             Text(
                 text = label,
                 fontFamily = ReemKufiFontFamily,
                 fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                fontSize = 14.sp,
+                fontSize = 12.sp,
+                lineHeight = 14.sp,
+                maxLines = 2,
+                textAlign = TextAlign.Center,
                 color = if (selected) EmeraldPrimary else MaterialTheme.colorScheme.onSurfaceVariant
             )
         }
@@ -826,6 +925,130 @@ private fun EventLine(key: String, value: String) {
     )
 }
 
+@Composable
+private fun SilentLoginShadowSnapshotCard(
+    snapshot: SilentLoginShadowSnapshot
+) {
+    Card(
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(1.dp, EmeraldPrimary.copy(alpha = 0.4f), RoundedCornerShape(16.dp))
+            .testTag("login_attempt_diag_snapshot_card"),
+        colors = CardDefaults.cardColors(containerColor = ElevatedNavyCard),
+        shape = RoundedCornerShape(16.dp)
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Text(
+                text = "لقطة محاولة الدخول (Shadow Mode)",
+                style = MaterialTheme.typography.titleMedium,
+                color = EmeraldPrimary,
+                fontWeight = FontWeight.Bold
+            )
+
+            SnapshotRow("وضع المراقبة", snapshot.monitoringMode)
+            SnapshotRow("يتحكم في الدخول", if (snapshot.controlsLogin) "نعم" else "لا")
+            SnapshotRow("Attempt ID (مختصر)", snapshot.shortAttemptId.ifBlank { "-" })
+            SnapshotRow("Session ID (مختصر)", snapshot.shortSessionId.ifBlank { "-" })
+            SnapshotRow("SSID", snapshot.ssid.ifBlank { "غير متاح" })
+            SnapshotRow("Provider", snapshot.providerKey.ifBlank { "-" })
+            SnapshotRow("Login mode", snapshot.loginMode.ifBlank { "-" })
+            SnapshotRow("State", snapshot.state.ifBlank { "-" })
+            SnapshotRow("Portal host (منقح)", snapshot.portalHost.ifBlank { "-" })
+            SnapshotRow("Started at", SilentLoginShadowDiagnosticStore.formatTimeOrDash(snapshot.startedAtMs))
+            SnapshotRow("Submitted at", SilentLoginShadowDiagnosticStore.formatTimeOrDash(snapshot.submittedAtMs))
+            SnapshotRow("Finished at", SilentLoginShadowDiagnosticStore.formatTimeOrDash(snapshot.finishedAtMs))
+            SnapshotRow("Form detected", if (snapshot.formDetected) "نعم" else "لا")
+            SnapshotRow("Code filled", if (snapshot.codeFilled) "نعم" else "لا")
+            SnapshotRow("Submit clicked", if (snapshot.submitClicked) "نعم" else "لا")
+            SnapshotRow("Moved away from login", if (snapshot.movedAwayFromLogin) "نعم" else "لا")
+            SnapshotRow(
+                "Internet check passed",
+                when (snapshot.internetCheckPassed) {
+                    true -> "نعم"
+                    false -> "لا"
+                    null -> "-"
+                }
+            )
+            SnapshotRow(
+                "Verification evidence",
+                if (snapshot.verificationEvidences.isEmpty()) {
+                    "-"
+                } else {
+                    snapshot.verificationEvidences.joinToString(", ")
+                }
+            )
+            SnapshotRow("Failure reason", snapshot.failureReason.ifBlank { "-" })
+            SnapshotRow("Final result", snapshot.finalResult.ifBlank { "-" })
+            SnapshotRow("Card (مخفي)", snapshot.maskedCardCode.ifBlank { "-" })
+        }
+    }
+}
+
+@Composable
+private fun SilentLoginShadowEventCard(
+    event: SilentLoginShadowEvent
+) {
+    val accent = when (event.eventType) {
+        SilentLoginShadowEventType.SUCCESS_OBSERVED -> EmeraldPrimary
+        SilentLoginShadowEventType.SUCCESS_OBSERVED_WITH_WEAK_EVIDENCE,
+        SilentLoginShadowEventType.START_REJECTED_ACTIVE_ATTEMPT,
+        SilentLoginShadowEventType.STALE_CALLBACK_REJECTED,
+        SilentLoginShadowEventType.TERMINAL_CALLBACK_IGNORED,
+        SilentLoginShadowEventType.NEEDS_USER_ACTION_OBSERVED,
+        SilentLoginShadowEventType.SHADOW_SKIPPED -> AmberWarning
+        SilentLoginShadowEventType.FAILURE_OBSERVED,
+        SilentLoginShadowEventType.CANCELLED_OBSERVED,
+        SilentLoginShadowEventType.SHADOW_ERROR_CONTAINED -> MaterialTheme.colorScheme.error
+        else -> CyanSecondary
+    }
+
+    Card(
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(1.dp, GlassBorder, RoundedCornerShape(14.dp)),
+        colors = CardDefaults.cardColors(containerColor = GlassCardBg),
+        shape = RoundedCornerShape(14.dp)
+    ) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(3.dp)
+        ) {
+            Text(
+                text = "${SilentLoginShadowDiagnosticStore.formatClockTime(event.timestamp)} — ${event.eventType.name}",
+                fontFamily = JetBrainsMonoFontFamily,
+                fontWeight = FontWeight.Bold,
+                fontSize = 13.sp,
+                color = accent
+            )
+            EventLine("Attempt / Session", "${event.shortAttemptId} / ${event.shortSessionId}")
+            EventLine("State", event.state)
+            if (event.ssid.isNotBlank()) EventLine("SSID", event.ssid)
+            if (event.providerKey.isNotBlank()) EventLine("Provider", event.providerKey)
+            if (event.portalHost.isNotBlank()) EventLine("Portal host", event.portalHost)
+            if (event.maskedCardCode.isNotBlank()) EventLine("Card", event.maskedCardCode)
+            EventLine(
+                "Flags",
+                "form=${event.formDetected}, filled=${event.codeFilled}, submit=${event.submitClicked}, moved=${event.movedAwayFromLogin}"
+            )
+            if (event.verificationEvidences.isNotEmpty()) {
+                EventLine("Evidence", event.verificationEvidences.joinToString(", "))
+            }
+            if (!event.failureReason.isNullOrBlank()) {
+                EventLine("Failure reason", event.failureReason)
+            }
+            if (!event.finalResult.isNullOrBlank()) {
+                EventLine("Final result", event.finalResult)
+            }
+            if (!event.reason.isNullOrBlank()) {
+                EventLine("Reason", event.reason)
+            }
+        }
+    }
+}
+
 internal fun resolveSsidUnavailableReason(
     context: Context,
     appAvailable: Boolean,
@@ -844,6 +1067,7 @@ internal fun resolveSsidUnavailableReason(
 private fun buildSafeReport(
     store: NetworkSessionShadowDiagnosticStore?,
     lastCardStore: LastCardDiagnosticStore?,
+    silentLoginStore: SilentLoginShadowDiagnosticStore?,
     session: NetworkSession,
     reason: String?
 ): String {
@@ -852,9 +1076,10 @@ private fun buildSafeReport(
             currentSession = session,
             ssidUnavailableReason = reason
         ) ?: "Context غير متوقع: تعذر الوصول إلى مخزن تشخيص جلسة الشبكة."
+        val silentLoginSection = silentLoginStore?.exportSafeSummary().orEmpty()
         val lastCardSection = lastCardStore?.exportSafeSummary().orEmpty()
         val switchSection = WifiSignalOptimizer.lastSwitchDiagnostic.value?.toSafeSummary().orEmpty()
-        listOf(networkSection, lastCardSection, switchSection)
+        listOf(networkSection, silentLoginSection, lastCardSection, switchSection)
             .filter { it.isNotBlank() }
             .joinToString("\n\n")
     }.getOrDefault("تعذر تجهيز تقرير تشخيص جلسة الشبكة.")

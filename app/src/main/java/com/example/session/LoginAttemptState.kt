@@ -47,6 +47,7 @@ enum class LoginAttemptState(
                 next == CANCELLED
             LOADING_PORTAL -> next == FORM_DETECTED ||
                 next == SUBMITTING ||
+                next == VERIFYING ||
                 next == NEEDS_USER_ACTION ||
                 next == FAILURE ||
                 next == CANCELLED
