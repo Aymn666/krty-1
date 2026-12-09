@@ -17,6 +17,8 @@ enum class SilentLoginShadowEventType {
     VERIFYING,
     SUCCESS_OBSERVED,
     SUCCESS_OBSERVED_WITH_WEAK_EVIDENCE,
+    BALANCE_EXTRACTED,
+    BALANCE_NOT_AVAILABLE,
     FAILURE_OBSERVED,
     NEEDS_USER_ACTION_OBSERVED,
     CANCELLED_OBSERVED,
@@ -50,7 +52,8 @@ data class SilentLoginShadowEvent(
     val failureReason: String? = null,
     val finalResult: String? = null,
     val reason: String? = null,
-    val isWeakEvidenceSuccess: Boolean = false
+    val isWeakEvidenceSuccess: Boolean = false,
+    val balanceSummary: String = ""
 )
 
 /**
@@ -79,5 +82,6 @@ data class SilentLoginShadowSnapshot(
     val finalResult: String = "",
     val maskedCardCode: String = "",
     val isWeakEvidenceSuccess: Boolean = false,
+    val balanceSummary: String = "",
     val lastUpdatedAtMs: Long = 0L
 )

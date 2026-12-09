@@ -5,6 +5,8 @@ package com.example.session.diagnostics
  */
 enum class LastCardIdentitySource {
     NETWORK_SESSION,
+    ACTIVE_WIFI_QUERY,
+    ATTEMPT_SNAPSHOT,
     LEGACY_FALLBACK,
     NONE
 }
@@ -130,5 +132,7 @@ data class LastCardDiagnosticSnapshot(
     val lastSaveStoredKey: String = "",
     val lastSaveMaskedCode: String = "",
     val successEvidence: LastCardSuccessEvidence = LastCardSuccessEvidence.UNKNOWN,
-    val lastSaveRejectedReason: LastCardSaveRejectedReason = LastCardSaveRejectedReason.NONE
+    val lastSaveRejectedReason: LastCardSaveRejectedReason = LastCardSaveRejectedReason.NONE,
+    val lastSaveIdentitySource: LastCardIdentitySource = LastCardIdentitySource.NONE,
+    val lastSaveIdentityNote: String = ""
 )

@@ -45,7 +45,8 @@ data class SaveLastCardOutcome(
     val storedKey: String = "",
     val skipReason: String? = null,
     val rejectedReason: LastCardSaveRejectedReason = LastCardSaveRejectedReason.NONE,
-    val successEvidence: LastCardSuccessEvidence = LastCardSuccessEvidence.UNKNOWN
+    val successEvidence: LastCardSuccessEvidence = LastCardSuccessEvidence.UNKNOWN,
+    val identitySource: LastCardIdentitySource = LastCardIdentitySource.NONE
 ) {
     val saved: Boolean get() = status == LastCardSaveResultStatus.SUCCESS
 }
@@ -108,8 +109,11 @@ object LastCardByProviderStore {
     private const val KEY_TIME_PREFIX = "last_card_time_"
     private const val LEGACY_JSON_KEY = "last_card_by_provider"
     private const val UNKNOWN_SSID = "<unknown ssid>"
+    private const val UNAVAILABLE_SSID_AR = "غير متاح"
     private const val LOG_TAG = "LAST_CARD"
     private const val SAVE_DEDUPE_WINDOW_MS = 15_000L
+    const val DEFAULT_SAVE_SESSION_WAIT_MS = 1_500L
+    const val DEFAULT_SAVE_SESSION_POLL_MS = 250L
 
     private data class CommittedAttemptFingerprint(
         val code: String,
@@ -254,7 +258,11 @@ object LastCardByProviderStore {
      * Centralized provider extraction delegated directly to [NetworkIdentityNormalizer.providerKey].
      * Strictly refuses portal URLs, portal hosts (e.g. `c.net`), and URL paths.
      */
-    fun getProviderKey(ssid: String?): String = NetworkIdentityNormalizer.providerKey(ssid)
+    fun getProviderKey(ssid: String?): String {
+        val cleanSsid = cleanRawSsid(ssid)
+        if (cleanSsid.isBlank()) return ""
+        return NetworkIdentityNormalizer.providerKey(cleanSsid)
+    }
 
     fun maskCardCode(code: String): String {
         val clean = code.trim()
@@ -366,8 +374,15 @@ object LastCardByProviderStore {
         )
         val sessionProvider = if (session != null && session.isWifiConnected && !session.isSsidMissing) {
             val cleanSessionSsid = cleanRawSsid(session.ssid)
-            session.providerKey.trim().uppercase(Locale.ROOT)
-                .ifBlank { getProviderKey(cleanSessionSsid) }
+            if (cleanSessionSsid.isNotBlank()) {
+                session.providerKey.trim()
+                    .takeUnless { NetworkIdentityNormalizer.isPortalUrlOrHost(it) || it == UNAVAILABLE_SSID_AR }
+                    ?.uppercase(Locale.ROOT)
+                    .orEmpty()
+                    .ifBlank { getProviderKey(cleanSessionSsid) }
+            } else {
+                ""
+            }
         } else {
             ""
         }
@@ -451,6 +466,123 @@ object LastCardByProviderStore {
     }
 
     /**
+     * Resolves network identity strictly for saving a confirmed successful card:
+     * 1) Trusted [NetworkSessionRepository.currentSession] (`isWifiConnected`, non-blank `ssid`, `!isSsidMissing`, non-blank `providerKey`).
+     * 2) Immediate Wi-Fi SSID query via `liveWifiSsidProvider` ([resolveCurrentWifiSsid]) + [NetworkIdentityNormalizer.providerKey].
+     * 3) Bounded polling up to [waitForSessionTimeoutMs] (every [pollIntervalMs]) on `NetworkSessionRepository` for late callbacks.
+     * 4) Attempt-frozen snapshot SSID ([attemptLatestResolvedSsid] then [attemptFixedSsid]) if trusted & yields non-blank `providerKey`.
+     * 5) Otherwise [LastCardIdentitySource.NONE] so callers skip saving with [LastCardSaveRejectedReason.NO_TRUSTED_SSID].
+     *
+     * Never derives `providerKey` from `portalHost` / `portalUrl` / `c.net`, and never reads `SettingsDataStore.lastNetworkName`.
+     */
+    suspend fun resolveNetworkIdentityForSave(
+        context: Context,
+        attemptFixedSsid: String = "",
+        attemptLatestResolvedSsid: String = "",
+        portalUrlHint: String? = null,
+        waitForSessionTimeoutMs: Long = DEFAULT_SAVE_SESSION_WAIT_MS,
+        pollIntervalMs: Long = DEFAULT_SAVE_SESSION_POLL_MS,
+        liveWifiSsidProvider: (Context) -> String = ::resolveCurrentWifiSsid
+    ): LastCardIdentityResolution {
+        val appContext = context.applicationContext
+        val initialSession = readActiveNetworkSession(appContext)
+        val portalHostEvidence = NetworkIdentityNormalizer.extractPortalHostForEvidence(
+            portalUrlHint?.takeIf { it.isNotBlank() } ?: initialSession?.portalUrl
+        )
+
+        // 1. NetworkSessionRepository.currentSession
+        resolveTrustedSessionIdentity(initialSession, portalHostEvidence)?.let { return it }
+
+        // 2. Immediate active Wi-Fi query
+        val liveSsid = cleanRawSsid(liveWifiSsidProvider(appContext))
+        val liveProvider = getProviderKey(liveSsid)
+        if (liveSsid.isNotBlank() && liveProvider.isNotBlank()) {
+            return LastCardIdentityResolution(
+                ssid = liveSsid,
+                providerKey = liveProvider,
+                source = LastCardIdentitySource.ACTIVE_WIFI_QUERY,
+                sessionId = initialSession?.sessionId.orEmpty(),
+                networkSessionProviderKey = "",
+                portalHostEvidence = portalHostEvidence,
+                wasPortalHostUsedAsProvider = false
+            )
+        }
+
+        // 3. Short bounded poll on NetworkSessionRepository for late SSID callback
+        if (waitForSessionTimeoutMs > 0L && pollIntervalMs > 0L) {
+            val maxPolls = ((waitForSessionTimeoutMs + pollIntervalMs - 1L) / pollIntervalMs)
+                .toInt()
+                .coerceAtLeast(1)
+            var remaining = waitForSessionTimeoutMs
+            var pollCount = 0
+            while (remaining > 0L && pollCount < maxPolls) {
+                val sleepMs = minOf(pollIntervalMs, remaining)
+                kotlinx.coroutines.delay(sleepMs)
+                remaining -= sleepMs
+                pollCount++
+                val polledSession = readActiveNetworkSession(appContext)
+                val polledPortalHost = NetworkIdentityNormalizer.extractPortalHostForEvidence(
+                    portalUrlHint?.takeIf { it.isNotBlank() } ?: polledSession?.portalUrl
+                )
+                resolveTrustedSessionIdentity(polledSession, polledPortalHost)?.let { return it }
+            }
+        }
+
+        // 4. AttemptSnapshot fallback (latestResolvedSsid from NetworkSession during attempt, then fixedSsid)
+        val latestSession = readActiveNetworkSession(appContext)
+        val latestPortalHost = portalHostEvidence.ifBlank {
+            NetworkIdentityNormalizer.extractPortalHostForEvidence(latestSession?.portalUrl)
+        }
+        for (candidate in listOf(attemptLatestResolvedSsid, attemptFixedSsid)) {
+            val cleanCandidate = cleanRawSsid(candidate)
+            val provider = getProviderKey(cleanCandidate)
+            if (cleanCandidate.isNotBlank() && provider.isNotBlank()) {
+                return LastCardIdentityResolution(
+                    ssid = cleanCandidate,
+                    providerKey = provider,
+                    source = LastCardIdentitySource.ATTEMPT_SNAPSHOT,
+                    sessionId = latestSession?.sessionId.orEmpty(),
+                    networkSessionProviderKey = "",
+                    portalHostEvidence = latestPortalHost,
+                    wasPortalHostUsedAsProvider = false
+                )
+            }
+        }
+
+        // 5. No trusted network identity available
+        return LastCardIdentityResolution(
+            ssid = "",
+            providerKey = "",
+            source = LastCardIdentitySource.NONE,
+            sessionId = latestSession?.sessionId.orEmpty(),
+            networkSessionProviderKey = "",
+            portalHostEvidence = latestPortalHost,
+            wasPortalHostUsedAsProvider = false
+        )
+    }
+
+    private fun resolveTrustedSessionIdentity(
+        session: NetworkSession?,
+        portalHostEvidence: String
+    ): LastCardIdentityResolution? {
+        if (session == null || !session.isWifiConnected || session.isSsidMissing) return null
+        val cleanSsid = cleanRawSsid(session.ssid)
+        val rawProvider = session.providerKey.trim()
+        if (cleanSsid.isBlank() || rawProvider.isBlank()) return null
+        if (NetworkIdentityNormalizer.isPortalUrlOrHost(rawProvider)) return null
+        val provider = rawProvider.uppercase(Locale.ROOT)
+        return LastCardIdentityResolution(
+            ssid = cleanSsid,
+            providerKey = provider,
+            source = LastCardIdentitySource.NETWORK_SESSION,
+            sessionId = session.sessionId,
+            networkSessionProviderKey = provider,
+            portalHostEvidence = portalHostEvidence,
+            wasPortalHostUsedAsProvider = false
+        )
+    }
+
+    /**
      * Synchronously commits the last confirmed card for a provider in SharedPreferences.
      * Never saves empty/unknown SSIDs, portal hosts (`c.net`), or blank codes.
      */
@@ -495,9 +627,19 @@ object LastCardByProviderStore {
         val diag = LastCardDiagnosticStore.getInstance(appContext)
 
         val activeSession = readActiveNetworkSession(appContext)
-        val activeSessionProvider = if (activeSession != null && activeSession.isWifiConnected && !activeSession.isSsidMissing) {
-            activeSession.providerKey.trim().uppercase(Locale.ROOT)
-                .ifBlank { getProviderKey(activeSession.ssid) }
+        val cleanActiveSessionSsid = activeSession?.let { cleanRawSsid(it.ssid) }.orEmpty()
+        val activeSessionProvider = if (activeSession != null &&
+            activeSession.isWifiConnected &&
+            !activeSession.isSsidMissing &&
+            cleanActiveSessionSsid.isNotBlank()
+        ) {
+            activeSession.providerKey.trim()
+                .takeUnless {
+                    NetworkIdentityNormalizer.isPortalUrlOrHost(it) || it == UNAVAILABLE_SSID_AR
+                }
+                ?.uppercase(Locale.ROOT)
+                .orEmpty()
+                .ifBlank { getProviderKey(cleanActiveSessionSsid) }
         } else {
             ""
         }
@@ -546,7 +688,8 @@ object LastCardByProviderStore {
                     storedKey = keyName,
                     skipReason = LastCardSaveRejectedReason.DUPLICATE_SAVE_SUPPRESSED.name,
                     rejectedReason = LastCardSaveRejectedReason.DUPLICATE_SAVE_SUPPRESSED,
-                    successEvidence = successEvidence
+                    successEvidence = successEvidence,
+                    identitySource = identitySource
                 )
             }
         }
@@ -582,12 +725,14 @@ object LastCardByProviderStore {
                 ssid = cleanSsid,
                 storedKey = keyName,
                 skipReason = "card_code_blank",
-                rejectedReason = LastCardSaveRejectedReason.NO_CARD_CODE
+                rejectedReason = LastCardSaveRejectedReason.NO_CARD_CODE,
+                identitySource = identitySource
             )
         }
 
         if (cleanSsid.isBlank() ||
             cleanSsid.equals(UNKNOWN_SSID, ignoreCase = true) ||
+            cleanSsid == UNAVAILABLE_SSID_AR ||
             NetworkIdentityNormalizer.isPortalUrlOrHost(fixedSsid) ||
             resolvedProvider.isBlank()
         ) {
@@ -610,7 +755,8 @@ object LastCardByProviderStore {
                 ssid = cleanSsid,
                 storedKey = keyName,
                 skipReason = "network_identity_missing",
-                rejectedReason = LastCardSaveRejectedReason.NO_TRUSTED_SSID
+                rejectedReason = LastCardSaveRejectedReason.NO_TRUSTED_SSID,
+                identitySource = identitySource
             )
         }
 
@@ -633,7 +779,8 @@ object LastCardByProviderStore {
                 ssid = cleanSsid,
                 storedKey = keyName,
                 skipReason = LastCardSaveRejectedReason.PROVIDER_MISMATCH.name,
-                rejectedReason = LastCardSaveRejectedReason.PROVIDER_MISMATCH
+                rejectedReason = LastCardSaveRejectedReason.PROVIDER_MISMATCH,
+                identitySource = identitySource
             )
         }
 
@@ -673,7 +820,7 @@ object LastCardByProviderStore {
                 successEvidence = successEvidence
             )
             debugLog(
-                "saveResult providerKey=$resolvedProvider ssid='$cleanSsid' masked=$maskedCode evidence=$successEvidence committed=true"
+                "saveResult providerKey=$resolvedProvider ssid='$cleanSsid' masked=$maskedCode source=$identitySource evidence=$successEvidence committed=true"
             )
             return SaveLastCardOutcome(
                 status = LastCardSaveResultStatus.SUCCESS,
@@ -681,7 +828,8 @@ object LastCardByProviderStore {
                 ssid = cleanSsid,
                 storedKey = keyName,
                 rejectedReason = LastCardSaveRejectedReason.NONE,
-                successEvidence = successEvidence
+                successEvidence = successEvidence,
+                identitySource = identitySource
             )
         } else {
             diag.recordSaveFailed(
@@ -702,7 +850,8 @@ object LastCardByProviderStore {
                 ssid = cleanSsid,
                 storedKey = keyName,
                 skipReason = "shared_prefs_commit_returned_false",
-                rejectedReason = LastCardSaveRejectedReason.COMMIT_FAILED
+                rejectedReason = LastCardSaveRejectedReason.COMMIT_FAILED,
+                identitySource = identitySource
             )
         }
     }
@@ -1086,7 +1235,10 @@ object LastCardByProviderStore {
         return ""
     }
 
-    fun cleanRawSsid(raw: String?): String = NetworkIdentityNormalizer.cleanSsid(raw)
+    fun cleanRawSsid(raw: String?): String {
+        val cleaned = NetworkIdentityNormalizer.cleanSsid(raw)
+        return if (cleaned == UNAVAILABLE_SSID_AR) "" else cleaned
+    }
 
     private fun readActiveNetworkSession(appContext: Context): NetworkSession? {
         return KartiApplication.fromOrNull(appContext)

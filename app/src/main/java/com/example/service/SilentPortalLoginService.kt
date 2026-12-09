@@ -108,7 +108,8 @@ class SilentPortalLoginService :
         val fixedProviderKey: String,
         val fixedSessionId: String,
         val identitySource: LastCardIdentitySource,
-        val portalHostEvidence: String = ""
+        val portalHostEvidence: String = "",
+        val latestResolvedSsid: String = ""
     )
 
     private var activeCode: String = ""
@@ -133,9 +134,11 @@ class SilentPortalLoginService :
     private var lastObservedHasBalanceData: Boolean = false
     private var lastObservedIsKnownSuccessUrl: Boolean = false
 
+    private var sessionObserverJob: Job? = null
     private var reloadFlowJob: Job? = null
     private var retryInjectJob: Job? = null
     private var timeoutJob: Job? = null
+    private var saveAndFinalizeJob: Job? = null
     private var autoFinishJob: Job? = null
 
     override fun onCreate() {
@@ -178,9 +181,11 @@ class SilentPortalLoginService :
     }
 
     private fun startLoginAttempt() {
+        sessionObserverJob?.cancel()
         reloadFlowJob?.cancel()
         retryInjectJob?.cancel()
         timeoutJob?.cancel()
+        saveAndFinalizeJob?.cancel()
         autoFinishJob?.cancel()
         reloadFinishedSignal?.cancel()
         reloadFinishedSignal = null
@@ -201,6 +206,8 @@ class SilentPortalLoginService :
         lastObservedHasLogoutControl = false
         lastObservedHasBalanceData = false
         lastObservedIsKnownSuccessUrl = false
+
+        observeNetworkSessionDuringAttempt(attemptSeq)
 
         CardDispatchCoordinator.updateSilentLoginState(
             SilentLoginState.Connecting(
@@ -237,6 +244,43 @@ class SilentPortalLoginService :
                     "⚠️ لم يتم تسجيل الدخول، يرجى التحقق من الكرت أو الشبكة",
                     LoginFailureReason.TIMEOUT
                 )
+            }
+        }
+    }
+
+    private fun observeNetworkSessionDuringAttempt(boundAttemptSeq: Long) {
+        sessionObserverJob?.cancel()
+        val repo = KartiApplication.fromOrNull(applicationContext)?.networkSessionRepository ?: return
+        sessionObserverJob = lifecycleScope.launch {
+            repo.currentSession.collect { session ->
+                if (boundAttemptSeq != attemptSeq || isTerminalState) return@collect
+                if (session.isWifiConnected && !session.isSsidMissing) {
+                    val cleanSsid = LastCardByProviderStore.cleanRawSsid(session.ssid)
+                    val provider = session.providerKey.trim()
+                        .takeIf { it.isNotBlank() && !NetworkIdentityNormalizer.isPortalUrlOrHost(it) }
+                        ?.uppercase(java.util.Locale.ROOT)
+                        ?: LastCardByProviderStore.getProviderKey(cleanSsid)
+                    if (cleanSsid.isNotBlank() && provider.isNotBlank()) {
+                        activeNetworkName = cleanSsid
+                        val existing = currentAttemptSnapshot
+                        if (existing != null && existing.attemptId == boundAttemptSeq) {
+                            currentAttemptSnapshot = existing.copy(
+                                fixedSsid = existing.fixedSsid.ifBlank { cleanSsid },
+                                fixedProviderKey = existing.fixedProviderKey.ifBlank { provider },
+                                fixedSessionId = session.sessionId.ifBlank { existing.fixedSessionId },
+                                identitySource = if (existing.fixedSsid.isBlank()) {
+                                    LastCardIdentitySource.NETWORK_SESSION
+                                } else {
+                                    existing.identitySource
+                                },
+                                portalHostEvidence = existing.portalHostEvidence.ifBlank {
+                                    NetworkIdentityNormalizer.extractPortalHostForEvidence(session.portalUrl)
+                                },
+                                latestResolvedSsid = cleanSsid
+                            )
+                        }
+                    }
+                }
             }
         }
     }
@@ -586,10 +630,19 @@ class SilentPortalLoginService :
             context = applicationContext,
             attemptId = attempt.attemptId,
             cardCode = attempt.fixedCardCode,
-            fallbackSsid = attempt.fixedSsid
-        )
+            fallbackSsid = attempt.latestResolvedSsid.ifBlank { attempt.fixedSsid }
+        ).let { fresh ->
+            val bestLatest = fresh.latestResolvedSsid.ifBlank { attempt.latestResolvedSsid }
+            if (bestLatest.isNotBlank() && fresh.latestResolvedSsid != bestLatest) {
+                fresh.copy(latestResolvedSsid = bestLatest)
+            } else {
+                fresh
+            }
+        }
         currentAttemptSnapshot = refreshedBeforeSubmit
-        activeNetworkName = refreshedBeforeSubmit.fixedSsid
+        if (refreshedBeforeSubmit.fixedSsid.isNotBlank()) {
+            activeNetworkName = refreshedBeforeSubmit.fixedSsid
+        }
 
         val cbSeq = refreshedBeforeSubmit.attemptId
         val cbHandle = currentShadowHandle
@@ -942,7 +995,8 @@ class SilentPortalLoginService :
                 timeLeftText = timeLeftText,
                 statusDetails = statusDetails,
                 portalUrl = pageUrl,
-                successEvidence = initialDecision.evidence
+                successEvidence = initialDecision.evidence,
+                inspectorSucceeded = json != null
             )
             return
         }
@@ -979,7 +1033,8 @@ class SilentPortalLoginService :
                     timeLeftText = timeLeftText,
                     statusDetails = statusDetails,
                     portalUrl = pageUrl,
-                    successEvidence = probeDecision.evidence
+                    successEvidence = probeDecision.evidence,
+                    inspectorSucceeded = json != null
                 )
                 return
             }
@@ -1026,7 +1081,8 @@ class SilentPortalLoginService :
         timeLeftText: String,
         statusDetails: String,
         portalUrl: String = currentUrl,
-        successEvidence: LastCardSuccessEvidence = LastCardSuccessEvidence.UNKNOWN
+        successEvidence: LastCardSuccessEvidence = LastCardSuccessEvidence.UNKNOWN,
+        inspectorSucceeded: Boolean = true
     ) {
         if (isTerminalState) {
             SilentLoginAttemptShadowBridge.onTerminalCallbackIgnored(
@@ -1037,6 +1093,7 @@ class SilentPortalLoginService :
             return
         }
         isTerminalState = true
+        sessionObserverJob?.cancel()
         timeoutJob?.cancel()
         reloadFlowJob?.cancel()
         retryInjectJob?.cancel()
@@ -1054,19 +1111,14 @@ class SilentPortalLoginService :
             cardCode = activeCode,
             fallbackSsid = activeNetworkName
         )
-        val saveOutcome = commitLastCardForConfirmedAttempt(
-            context = applicationContext,
-            attempt = attempt,
-            portalUrl = portalUrl,
-            successEvidence = successEvidence
-        )
         val fixedCode = attempt.fixedCardCode
-        val fixedSsid = saveOutcome.ssid.ifBlank { attempt.fixedSsid }
+        val shadowHandle = currentShadowHandle
+        val boundSeq = attemptSeq
 
         SilentLoginAttemptShadowBridge.onSuccessObserved(
             context = applicationContext,
-            handle = currentShadowHandle,
-            currentServiceAttemptSeq = attemptSeq,
+            handle = shadowHandle,
+            currentServiceAttemptSeq = boundSeq,
             portalUrlOrHost = portalUrl,
             balanceText = balanceText,
             timeLeftText = timeLeftText,
@@ -1085,15 +1137,12 @@ class SilentPortalLoginService :
             cardCodeToRedact = fixedCode
         )
 
-        CardDispatchCoordinator.markPortalLoginSuccess(
-            context = applicationContext,
-            code = fixedCode,
-            confirmedNetworkName = fixedSsid
-        )
+        val app = KartiApplication.fromOrNull(applicationContext)
+
         CardDispatchCoordinator.updateSilentLoginState(
             SilentLoginState.Success(
                 code = fixedCode,
-                networkName = fixedSsid,
+                networkName = attempt.latestResolvedSsid.ifBlank { attempt.fixedSsid },
                 balanceText = balanceText,
                 timeLeftText = timeLeftText,
                 statusDetails = statusDetails
@@ -1101,20 +1150,79 @@ class SilentPortalLoginService :
         )
         stopService(Intent(this, OverlayBubbleService::class.java))
         startSilentForeground(successTitle)
-        postExpandedSuccessNotification(
-            title = successTitle,
-            balanceText = balanceText,
-            timeLeftText = timeLeftText
-        )
 
-        lifecycleScope.launch {
-            val app = applicationContext as? KartiApplication
+        saveAndFinalizeJob?.cancel()
+        saveAndFinalizeJob = lifecycleScope.launch {
+            val saveOutcome = commitLastCardForConfirmedAttemptAsync(
+                context = applicationContext,
+                attempt = attempt,
+                portalUrl = portalUrl,
+                successEvidence = successEvidence
+            )
+            if (boundSeq != attemptSeq) return@launch
+
+            val confirmedSsid = saveOutcome.ssid.ifBlank {
+                attempt.latestResolvedSsid.ifBlank { attempt.fixedSsid }
+            }
+            val confirmedProviderKey = saveOutcome.providerKey.ifBlank { attempt.fixedProviderKey }
+            if (confirmedSsid.isNotBlank()) {
+                activeNetworkName = confirmedSsid
+            }
+
+            app?.silentLoginShadowDiagnosticStore?.recordBalanceObservation(
+                balanceText = balanceText,
+                timeLeftText = timeLeftText,
+                loginMode = com.example.session.LoginMode.SILENT.name,
+                attemptId = shadowHandle?.shadowAttemptId ?: "-",
+                sessionId = attempt.fixedSessionId.ifBlank { "-" },
+                ssid = confirmedSsid,
+                providerKey = confirmedProviderKey,
+                portalHost = portalUrl,
+                cardCodeToRedact = fixedCode,
+                notAvailableReason = if (!inspectorSucceeded) {
+                    com.example.session.diagnostics.SilentLoginShadowDiagnosticStore.REASON_BALANCE_TIMEOUT_OR_PARSE_FAILURE
+                } else {
+                    com.example.session.diagnostics.SilentLoginShadowDiagnosticStore.REASON_PAGE_LACKS_BALANCE_FIELDS
+                }
+            )
+
+            if (saveOutcome.saved && confirmedSsid.isNotBlank()) {
+                CardDispatchCoordinator.markPortalLoginSuccess(
+                    context = applicationContext,
+                    code = fixedCode,
+                    confirmedNetworkName = confirmedSsid
+                )
+            } else {
+                CardDispatchCoordinator.clearPendingCode()
+            }
+
+            CardDispatchCoordinator.updateSilentLoginState(
+                SilentLoginState.Success(
+                    code = fixedCode,
+                    networkName = confirmedSsid,
+                    balanceText = balanceText,
+                    timeLeftText = timeLeftText,
+                    statusDetails = statusDetails
+                )
+            )
+
             app?.settingsDataStore?.saveLastBalanceInfo(
                 balanceText = balanceText,
                 timeLeftText = timeLeftText,
-                networkName = fixedSsid,
+                networkName = confirmedSsid,
                 cardCode = fixedCode
             )
+
+            PortalSuccessNotificationHelper.postSuccessNotification(
+                context = this@SilentPortalLoginService,
+                title = successTitle,
+                balanceText = balanceText,
+                timeLeftText = timeLeftText,
+                networkName = confirmedSsid,
+                cardCode = fixedCode,
+                source = PortalSuccessNotificationHelper.NotificationSource.SILENT
+            )
+
             val vibrate = app?.settingsDataStore?.settingsFlow?.first()?.vibrationEnabled ?: true
             if (vibrate) {
                 PermissionHelper.triggerSuccessVibration(this@SilentPortalLoginService)
@@ -1143,73 +1251,6 @@ class SilentPortalLoginService :
                 CardDispatchCoordinator.clearSilentLoginState()
                 stopSelf()
             }
-        }
-    }
-
-    private fun postExpandedSuccessNotification(
-        title: String,
-        balanceText: String,
-        timeLeftText: String
-    ) {
-        if (!PermissionHelper.isNotificationGranted(this)) return
-        val notificationManager = getSystemService(NotificationManager::class.java) ?: return
-
-        val openAppIntent = PendingIntent.getActivity(
-            this,
-            215,
-            Intent(this, MainActivity::class.java).apply {
-                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
-            },
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-        )
-
-        val summaryLine = when {
-            balanceText.isNotBlank() -> "📦 رصيدك الحالي: $balanceText"
-            timeLeftText.isNotBlank() -> "⏳ الصلاحية المتبقية: $timeLeftText"
-            else -> "الكود: $activeCode"
-        }
-
-        val expandedBody = buildString {
-            if (balanceText.isNotBlank()) {
-                append("📦 رصيدك الحالي: ")
-                append(balanceText)
-            }
-            if (timeLeftText.isNotBlank()) {
-                if (isNotEmpty()) append('\n')
-                append("⏳ الصلاحية المتبقية: ")
-                append(timeLeftText)
-            }
-            if (activeNetworkName.isNotBlank()) {
-                if (isNotEmpty()) append('\n')
-                append("الشبكة: ")
-                append(activeNetworkName)
-            }
-            if (isEmpty()) {
-                append("تم تأكيد الاتصال بالإنترنت بالكود: ")
-                append(activeCode)
-            } else {
-                append('\n')
-                append("الكود: ")
-                append(activeCode)
-            }
-        }
-
-        val notification = NotificationCompat.Builder(this, KartiApplication.CHANNEL_PORTAL_ALERT)
-            .setSmallIcon(R.mipmap.ic_launcher_round)
-            .setContentTitle(title)
-            .setContentText(summaryLine)
-            .setStyle(
-                NotificationCompat.BigTextStyle()
-                    .setBigContentTitle(title)
-                    .bigText(expandedBody)
-            )
-            .setContentIntent(openAppIntent)
-            .setAutoCancel(true)
-            .setPriority(NotificationCompat.PRIORITY_HIGH)
-            .build()
-
-        runCatching {
-            notificationManager.notify(RESULT_NOTIFICATION_ID, notification)
         }
     }
 
@@ -1290,9 +1331,11 @@ class SilentPortalLoginService :
             currentServiceAttemptSeq = attemptSeq,
             cancelReason = "service_destroyed"
         )
+        sessionObserverJob?.cancel()
         timeoutJob?.cancel()
         reloadFlowJob?.cancel()
         retryInjectJob?.cancel()
+        saveAndFinalizeJob?.cancel()
         autoFinishJob?.cancel()
         reloadFinishedSignal?.cancel()
         mainHandler.removeCallbacksAndMessages(null)
@@ -1310,7 +1353,7 @@ class SilentPortalLoginService :
         const val EXTRA_CARD_CODE = "extra_card_code"
         const val EXTRA_NETWORK_NAME = "extra_network_name"
         private const val NOTIFICATION_ID = 4003
-        private const val RESULT_NOTIFICATION_ID = 4004
+        internal const val RESULT_NOTIFICATION_ID = 4004
         private const val POST_SUBMIT_WAIT_MS = 3_000L
         private const val POST_RELOAD_SETTLE_MS = 250L
         private const val RELOAD_WAIT_TIMEOUT_MS = 6_000L
@@ -1330,14 +1373,55 @@ class SilentPortalLoginService :
                 allowDetectedCoordinatorFallback = true,
                 allowAttemptCandidatesWhenDisconnected = true
             )
+            val trustedSsid = LastCardByProviderStore.cleanRawSsid(identity.ssid)
+            val trustedProvider = if (trustedSsid.isNotBlank()) {
+                identity.providerKey
+            } else {
+                ""
+            }
             return AttemptSnapshot(
                 attemptId = attemptId,
                 fixedCardCode = cardCode.trim(),
-                fixedSsid = identity.ssid,
-                fixedProviderKey = identity.providerKey,
+                fixedSsid = trustedSsid,
+                fixedProviderKey = trustedProvider,
                 fixedSessionId = identity.sessionId,
-                identitySource = identity.source,
-                portalHostEvidence = identity.portalHostEvidence
+                identitySource = if (trustedSsid.isNotBlank()) identity.source else LastCardIdentitySource.NONE,
+                portalHostEvidence = identity.portalHostEvidence,
+                latestResolvedSsid = trustedSsid
+            )
+        }
+
+        internal suspend fun commitLastCardForConfirmedAttemptAsync(
+            context: android.content.Context,
+            attempt: AttemptSnapshot,
+            portalUrl: String = "",
+            successEvidence: LastCardSuccessEvidence = LastCardSuccessEvidence.UNKNOWN,
+            waitForSessionTimeoutMs: Long = LastCardByProviderStore.DEFAULT_SAVE_SESSION_WAIT_MS,
+            pollIntervalMs: Long = LastCardByProviderStore.DEFAULT_SAVE_SESSION_POLL_MS,
+            liveWifiSsidProvider: (android.content.Context) -> String = LastCardByProviderStore::resolveCurrentWifiSsid
+        ): SaveLastCardOutcome {
+            val appContext = context.applicationContext
+            val resolution = LastCardByProviderStore.resolveNetworkIdentityForSave(
+                context = appContext,
+                attemptFixedSsid = attempt.fixedSsid,
+                attemptLatestResolvedSsid = attempt.latestResolvedSsid,
+                portalUrlHint = portalUrl,
+                waitForSessionTimeoutMs = waitForSessionTimeoutMs,
+                pollIntervalMs = pollIntervalMs,
+                liveWifiSsidProvider = liveWifiSsidProvider
+            )
+            val hostEvidence = resolution.portalHostEvidence.ifBlank { attempt.portalHostEvidence }
+            return LastCardByProviderStore.saveSuccessfulCardForAttempt(
+                context = appContext,
+                fixedSsid = resolution.ssid,
+                fixedProviderKey = resolution.providerKey,
+                cardCode = attempt.fixedCardCode,
+                identitySource = resolution.source,
+                sessionId = attempt.fixedSessionId.ifBlank { resolution.sessionId },
+                attemptId = "silent_${attempt.attemptId}",
+                portalHostEvidence = hostEvidence,
+                portalUrlEvidence = portalUrl,
+                successEvidence = successEvidence
             )
         }
 
@@ -1347,38 +1431,189 @@ class SilentPortalLoginService :
             portalUrl: String = "",
             successEvidence: LastCardSuccessEvidence = LastCardSuccessEvidence.UNKNOWN
         ): SaveLastCardOutcome {
-            val appContext = context.applicationContext
-            val liveIdentity = LastCardByProviderStore.resolveLastCardIdentity(
-                context = appContext,
-                attempt.fixedSsid,
-                allowDetectedCoordinatorFallback = true,
-                allowAttemptCandidatesWhenDisconnected = true,
-                portalUrlHint = portalUrl
+            return kotlinx.coroutines.runBlocking {
+                commitLastCardForConfirmedAttemptAsync(
+                    context = context,
+                    attempt = attempt,
+                    portalUrl = portalUrl,
+                    successEvidence = successEvidence,
+                    waitForSessionTimeoutMs = 0L
+                )
+            }
+        }
+    }
+}
+
+internal object PortalSuccessNotificationHelper {
+
+    enum class NotificationSource {
+        SILENT,
+        PREVIEW
+    }
+
+    private const val NOTIFICATION_DEDUPE_WINDOW_MS = 15_000L
+    private val lock = Any()
+
+    @Volatile
+    private var lastPostedFingerprint: String = ""
+
+    @Volatile
+    private var lastPostedAtMs: Long = 0L
+
+    @Volatile
+    private var lastPostedSource: NotificationSource? = null
+
+    fun resetForTesting() {
+        synchronized(lock) {
+            lastPostedFingerprint = ""
+            lastPostedAtMs = 0L
+            lastPostedSource = null
+        }
+    }
+
+    fun buildSuccessNotification(
+        context: android.content.Context,
+        title: String,
+        balanceText: String,
+        timeLeftText: String,
+        networkName: String,
+        cardCode: String
+    ): Notification {
+        val appContext = context.applicationContext
+        val cleanCode = cardCode.trim()
+        val cleanNet = LastCardByProviderStore.cleanRawSsid(networkName)
+        val openAppIntent = PendingIntent.getActivity(
+            appContext,
+            215,
+            Intent(appContext, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            },
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+
+        val summaryLine = when {
+            balanceText.isNotBlank() -> "📦 رصيدك الحالي: $balanceText"
+            timeLeftText.isNotBlank() -> "⏳ الصلاحية المتبقية: $timeLeftText"
+            cleanCode.isNotBlank() -> "الكود: $cleanCode"
+            else -> "تم تسجيل الدخول بنجاح"
+        }
+
+        val expandedBody = buildString {
+            if (balanceText.isNotBlank()) {
+                append("📦 رصيدك الحالي: ")
+                append(balanceText)
+            }
+            if (timeLeftText.isNotBlank()) {
+                if (isNotEmpty()) append('\n')
+                append("⏳ الصلاحية المتبقية: ")
+                append(timeLeftText)
+            }
+            if (cleanNet.isNotBlank()) {
+                if (isNotEmpty()) append('\n')
+                append("الشبكة: ")
+                append(cleanNet)
+            }
+            if (isEmpty()) {
+                if (cleanCode.isNotBlank()) {
+                    append("تم تأكيد الاتصال بالإنترنت بالكود: ")
+                    append(cleanCode)
+                } else {
+                    append("تم تسجيل الدخول وعرض تفاصيل الرصيد")
+                }
+            } else if (cleanCode.isNotBlank()) {
+                append('\n')
+                append("الكود: ")
+                append(cleanCode)
+            }
+        }
+
+        return NotificationCompat.Builder(appContext, KartiApplication.CHANNEL_PORTAL_ALERT)
+            .setSmallIcon(R.mipmap.ic_launcher_round)
+            .setContentTitle(title)
+            .setContentText(summaryLine)
+            .setStyle(
+                NotificationCompat.BigTextStyle()
+                    .setBigContentTitle(title)
+                    .bigText(expandedBody)
             )
-            val finalSsid = liveIdentity.ssid.ifBlank { attempt.fixedSsid }
-            val finalProvider = liveIdentity.providerKey.ifBlank {
-                attempt.fixedProviderKey.ifBlank {
-                    NetworkIdentityNormalizer.providerKey(finalSsid)
+            .setContentIntent(openAppIntent)
+            .setAutoCancel(true)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .build()
+    }
+
+    fun postSuccessNotification(
+        context: android.content.Context,
+        title: String,
+        balanceText: String,
+        timeLeftText: String,
+        networkName: String,
+        cardCode: String,
+        source: NotificationSource,
+        timeProvider: () -> Long = { System.currentTimeMillis() },
+        notificationPoster: ((android.content.Context, Int, Notification) -> Unit)? = null
+    ): Boolean {
+        val appContext = context.applicationContext
+        val cleanBalance = balanceText.trim()
+        val cleanTime = timeLeftText.trim()
+        val cleanCode = cardCode.trim()
+        val cleanNet = LastCardByProviderStore.cleanRawSsid(networkName)
+        val fingerprint = listOf(
+            cleanCode,
+            cleanNet,
+            cleanBalance,
+            cleanTime
+        ).joinToString("|")
+
+        val now = timeProvider()
+        val shouldSuppress = synchronized(lock) {
+            val activeSilentState = CardDispatchCoordinator.silentLoginState.value
+            val silentFlowBusyOrCompleted = activeSilentState is SilentLoginState.Connecting ||
+                activeSilentState is SilentLoginState.Success
+            if (source == NotificationSource.PREVIEW && silentFlowBusyOrCompleted) {
+                true
+            } else {
+                val recent = (now - lastPostedAtMs) in 0L..NOTIFICATION_DEDUPE_WINDOW_MS
+                val samePayload = lastPostedFingerprint == fingerprint
+                val sameCardRecent = cleanCode.isNotBlank() &&
+                    lastPostedFingerprint.startsWith("$cleanCode|") &&
+                    recent
+                if (recent && (samePayload || (source == NotificationSource.PREVIEW && lastPostedSource == NotificationSource.SILENT && sameCardRecent))) {
+                    true
+                } else {
+                    lastPostedFingerprint = fingerprint
+                    lastPostedAtMs = now
+                    lastPostedSource = source
+                    false
                 }
             }
-            val source = if (liveIdentity.source != LastCardIdentitySource.NONE) {
-                liveIdentity.source
-            } else {
-                attempt.identitySource
-            }
-            val hostEvidence = liveIdentity.portalHostEvidence.ifBlank { attempt.portalHostEvidence }
-            return LastCardByProviderStore.saveSuccessfulCardForAttempt(
-                context = appContext,
-                fixedSsid = finalSsid,
-                fixedProviderKey = finalProvider,
-                cardCode = attempt.fixedCardCode,
-                identitySource = source,
-                sessionId = attempt.fixedSessionId.ifBlank { liveIdentity.sessionId },
-                attemptId = "silent_${attempt.attemptId}",
-                portalHostEvidence = hostEvidence,
-                portalUrlEvidence = portalUrl,
-                successEvidence = successEvidence
-            )
+        }
+        if (shouldSuppress) return false
+
+        if (notificationPoster == null && !PermissionHelper.isNotificationGranted(appContext)) {
+            return false
+        }
+
+        val notification = buildSuccessNotification(
+            context = appContext,
+            title = title,
+            balanceText = cleanBalance,
+            timeLeftText = cleanTime,
+            networkName = cleanNet,
+            cardCode = cleanCode
+        )
+
+        return if (notificationPoster != null) {
+            runCatching {
+                notificationPoster(appContext, 4004, notification)
+                true
+            }.getOrDefault(false)
+        } else {
+            val nm = appContext.getSystemService(NotificationManager::class.java) ?: return false
+            runCatching {
+                nm.notify(4004, notification)
+                true
+            }.getOrDefault(false)
         }
     }
 }

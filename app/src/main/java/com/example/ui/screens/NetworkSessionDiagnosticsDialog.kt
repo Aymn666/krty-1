@@ -686,6 +686,23 @@ private fun LastCardDiagnosticSnapshotCard(
             SnapshotRow("مصدر النتيجة", readSource.name)
             SnapshotRow("سبب تعطيل الزر", disableReason)
             SnapshotRow("Last save result", storedSnapshot.lastSaveResult.name)
+            SnapshotRow("Identity source for save", storedSnapshot.lastSaveIdentitySource.name)
+            if (storedSnapshot.lastSaveIdentityNote.isNotBlank()) {
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 2.dp),
+                    shape = RoundedCornerShape(10.dp),
+                    color = CyanSecondary.copy(alpha = 0.14f)
+                ) {
+                    Text(
+                        text = storedSnapshot.lastSaveIdentityNote,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = CyanSecondary,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                    )
+                }
+            }
             SnapshotRow("Success evidence", storedSnapshot.successEvidence.name)
             SnapshotRow("Last save rejected reason", storedSnapshot.lastSaveRejectedReason.name)
             if (!storedSnapshot.lastSaveSkipReason.isNullOrBlank()) {
@@ -982,6 +999,7 @@ private fun SilentLoginShadowSnapshotCard(
             )
             SnapshotRow("Failure reason", snapshot.failureReason.ifBlank { "-" })
             SnapshotRow("Final result", snapshot.finalResult.ifBlank { "-" })
+            SnapshotRow("Balance (منقح)", snapshot.balanceSummary.ifBlank { "-" })
             SnapshotRow("Card (مخفي)", snapshot.maskedCardCode.ifBlank { "-" })
         }
     }
@@ -992,12 +1010,14 @@ private fun SilentLoginShadowEventCard(
     event: SilentLoginShadowEvent
 ) {
     val accent = when (event.eventType) {
-        SilentLoginShadowEventType.SUCCESS_OBSERVED -> EmeraldPrimary
+        SilentLoginShadowEventType.SUCCESS_OBSERVED,
+        SilentLoginShadowEventType.BALANCE_EXTRACTED -> EmeraldPrimary
         SilentLoginShadowEventType.SUCCESS_OBSERVED_WITH_WEAK_EVIDENCE,
         SilentLoginShadowEventType.START_REJECTED_ACTIVE_ATTEMPT,
         SilentLoginShadowEventType.STALE_CALLBACK_REJECTED,
         SilentLoginShadowEventType.TERMINAL_CALLBACK_IGNORED,
         SilentLoginShadowEventType.NEEDS_USER_ACTION_OBSERVED,
+        SilentLoginShadowEventType.BALANCE_NOT_AVAILABLE,
         SilentLoginShadowEventType.SHADOW_SKIPPED -> AmberWarning
         SilentLoginShadowEventType.FAILURE_OBSERVED,
         SilentLoginShadowEventType.CANCELLED_OBSERVED,
@@ -1024,11 +1044,12 @@ private fun SilentLoginShadowEventCard(
                 color = accent
             )
             EventLine("Attempt / Session", "${event.shortAttemptId} / ${event.shortSessionId}")
-            EventLine("State", event.state)
+            EventLine("Mode / State", "${event.loginMode.ifBlank { "-" }} / ${event.state}")
             if (event.ssid.isNotBlank()) EventLine("SSID", event.ssid)
             if (event.providerKey.isNotBlank()) EventLine("Provider", event.providerKey)
             if (event.portalHost.isNotBlank()) EventLine("Portal host", event.portalHost)
             if (event.maskedCardCode.isNotBlank()) EventLine("Card", event.maskedCardCode)
+            if (event.balanceSummary.isNotBlank()) EventLine("Balance", event.balanceSummary)
             EventLine(
                 "Flags",
                 "form=${event.formDetected}, filled=${event.codeFilled}, submit=${event.submitClicked}, moved=${event.movedAwayFromLogin}"

@@ -99,12 +99,105 @@ class SilentLoginShadowDiagnosticStore(
                 finalResult = safeResult,
                 maskedCardCode = safeMasked,
                 isWeakEvidenceSuccess = isWeakEvidenceSuccess,
+                balanceSummary = if (attempt.state == com.example.session.LoginAttemptState.PREPARING ||
+                    attempt.state == com.example.session.LoginAttemptState.IDLE
+                ) {
+                    ""
+                } else {
+                    _snapshot.value.balanceSummary
+                },
                 lastUpdatedAtMs = timeProvider()
             )
             _snapshot.value = updatedSnapshot
             currentEventsSnapshot = _events.value
         }
         scheduleSave(currentEventsSnapshot, updatedSnapshot)
+    }
+
+    fun recordBalanceObservation(
+        balanceText: String,
+        timeLeftText: String,
+        loginMode: String = "SILENT",
+        attemptId: String = "-",
+        sessionId: String = "-",
+        ssid: String = "",
+        providerKey: String = "",
+        portalHost: String = "",
+        cardCodeToRedact: String = "",
+        notAvailableReason: String = REASON_PAGE_LACKS_BALANCE_FIELDS
+    ): SilentLoginShadowEvent? {
+        val safeSummary = sanitizeBalanceSummary(
+            balanceText = balanceText,
+            timeLeftText = timeLeftText,
+            secretCardCode = cardCodeToRedact
+        )
+        val hasValidBalance = safeSummary.isNotBlank()
+        val sanitizedReason = if (hasValidBalance) {
+            null
+        } else {
+            normalizeNotAvailableReason(notAvailableReason)
+        }
+        val currentEventsSnapshot: List<SilentLoginShadowEvent>
+        val updatedSnapshot: SilentLoginShadowSnapshot
+        synchronized(lock) {
+            val prev = _snapshot.value
+            val effectiveSession = shortenId(sessionId).takeIf { it != "-" } ?: prev.shortSessionId
+            val effectiveAttempt = shortenId(attemptId).takeIf { it != "-" } ?: prev.shortAttemptId
+            val effectiveSsid = sanitizeSsid(ssid).ifBlank { prev.ssid }
+            val effectiveProvider = sanitizeProvider(providerKey).ifBlank { prev.providerKey }
+            val effectiveHost = sanitizePortalHost(portalHost).ifBlank { prev.portalHost }
+            val effectiveMasked = ensureMaskedCardCode(cardCodeToRedact).ifBlank { prev.maskedCardCode }
+            val effectiveMode = sanitizeText(loginMode, cardCodeToRedact).ifBlank { prev.loginMode }
+
+            updatedSnapshot = prev.copy(
+                monitoringMode = "Shadow Mode",
+                controlsLogin = false,
+                shortAttemptId = effectiveAttempt,
+                shortSessionId = effectiveSession,
+                ssid = effectiveSsid,
+                providerKey = effectiveProvider,
+                loginMode = effectiveMode,
+                portalHost = effectiveHost,
+                maskedCardCode = effectiveMasked,
+                balanceSummary = if (hasValidBalance) safeSummary else "",
+                lastUpdatedAtMs = timeProvider()
+            )
+            _snapshot.value = updatedSnapshot
+            currentEventsSnapshot = _events.value
+        }
+        scheduleSave(currentEventsSnapshot, updatedSnapshot)
+
+        val snap = _snapshot.value
+        return recordEvent(
+            event = SilentLoginShadowEvent(
+                timestamp = timeProvider(),
+                eventType = if (hasValidBalance) {
+                    SilentLoginShadowEventType.BALANCE_EXTRACTED
+                } else {
+                    SilentLoginShadowEventType.BALANCE_NOT_AVAILABLE
+                },
+                shortAttemptId = snap.shortAttemptId,
+                shortSessionId = snap.shortSessionId,
+                ssid = snap.ssid,
+                providerKey = snap.providerKey,
+                loginMode = snap.loginMode,
+                state = snap.state,
+                portalHost = snap.portalHost,
+                maskedCardCode = snap.maskedCardCode,
+                formDetected = snap.formDetected,
+                codeFilled = snap.codeFilled,
+                submitClicked = snap.submitClicked,
+                movedAwayFromLogin = snap.movedAwayFromLogin,
+                internetCheckPassed = snap.internetCheckPassed,
+                verificationEvidences = snap.verificationEvidences,
+                failureReason = snap.failureReason.takeIf { it.isNotBlank() },
+                finalResult = snap.finalResult.takeIf { it.isNotBlank() },
+                reason = sanitizedReason,
+                isWeakEvidenceSuccess = snap.isWeakEvidenceSuccess,
+                balanceSummary = safeSummary
+            ),
+            secretCardCode = cardCodeToRedact
+        )
     }
 
     fun recordEvent(
@@ -205,6 +298,7 @@ class SilentLoginShadowDiagnosticStore(
             append("Weak evidence success=").append(if (snap.isWeakEvidenceSuccess) "نعم" else "لا").append('\n')
             append("Failure reason=").append(snap.failureReason.ifBlank { "-" }).append('\n')
             append("Final result=").append(snap.finalResult.ifBlank { "-" }).append('\n')
+            append("Balance=").append(snap.balanceSummary.ifBlank { "-" }).append('\n')
             append("Card=").append(snap.maskedCardCode.ifBlank { "-" }).append("\n\n")
 
             append("[Login Attempt Events: ").append(currentEvents.size).append("]\n")
@@ -224,6 +318,7 @@ class SilentLoginShadowDiagnosticStore(
                     if (ev.providerKey.isNotBlank()) append("  Provider: ").append(ev.providerKey).append('\n')
                     if (ev.portalHost.isNotBlank()) append("  Portal host: ").append(ev.portalHost).append('\n')
                     if (ev.maskedCardCode.isNotBlank()) append("  Card: ").append(ev.maskedCardCode).append('\n')
+                    if (ev.balanceSummary.isNotBlank()) append("  Balance: ").append(ev.balanceSummary).append('\n')
                     append("  Flags: form=").append(ev.formDetected)
                         .append(" filled=").append(ev.codeFilled)
                         .append(" submit=").append(ev.submitClicked)
@@ -341,6 +436,7 @@ class SilentLoginShadowDiagnosticStore(
                     if (!ev.finalResult.isNullOrBlank()) put("res", ev.finalResult)
                     if (!ev.reason.isNullOrBlank()) put("reason", ev.reason)
                     put("weak", ev.isWeakEvidenceSuccess)
+                    if (ev.balanceSummary.isNotBlank()) put("bal", ev.balanceSummary)
                 }
             )
         }
@@ -365,6 +461,7 @@ class SilentLoginShadowDiagnosticStore(
             put("res", diagSnapshot.finalResult)
             put("card", diagSnapshot.maskedCardCode)
             put("weak", diagSnapshot.isWeakEvidenceSuccess)
+            put("bal", diagSnapshot.balanceSummary)
             put("updatedAt", diagSnapshot.lastUpdatedAtMs)
         }
         return JSONObject().apply {
@@ -407,7 +504,8 @@ class SilentLoginShadowDiagnosticStore(
             failureReason = obj.optString("fail", "").takeIf { it.isNotBlank() },
             finalResult = obj.optString("res", "").takeIf { it.isNotBlank() },
             reason = obj.optString("reason", "").takeIf { it.isNotBlank() },
-            isWeakEvidenceSuccess = obj.optBoolean("weak", false)
+            isWeakEvidenceSuccess = obj.optBoolean("weak", false),
+            balanceSummary = obj.optString("bal", "")
         )
     }
 
@@ -445,6 +543,7 @@ class SilentLoginShadowDiagnosticStore(
             finalResult = sanitizeText(obj.optString("res", ""), null),
             maskedCardCode = ensureMaskedCardCode(obj.optString("card", "")),
             isWeakEvidenceSuccess = obj.optBoolean("weak", false),
+            balanceSummary = sanitizeSingleBalanceLine(obj.optString("bal", ""), null),
             lastUpdatedAtMs = obj.optLong("updatedAt", 0L)
         )
     }
@@ -468,7 +567,8 @@ class SilentLoginShadowDiagnosticStore(
                 .distinct(),
             failureReason = event.failureReason?.let { sanitizeText(it, secretCardCode) }?.takeIf { it.isNotBlank() },
             finalResult = event.finalResult?.let { sanitizeText(it, secretCardCode) }?.takeIf { it.isNotBlank() },
-            reason = event.reason?.let { sanitizeText(it, secretCardCode) }?.takeIf { it.isNotBlank() }
+            reason = event.reason?.let { sanitizeText(it, secretCardCode) }?.takeIf { it.isNotBlank() },
+            balanceSummary = sanitizeSingleBalanceLine(event.balanceSummary, secretCardCode)
         )
     }
 
@@ -494,7 +594,8 @@ class SilentLoginShadowDiagnosticStore(
             a.failureReason == b.failureReason &&
             a.finalResult == b.finalResult &&
             a.reason == b.reason &&
-            a.isWeakEvidenceSuccess == b.isWeakEvidenceSuccess
+            a.isWeakEvidenceSuccess == b.isWeakEvidenceSuccess &&
+            a.balanceSummary == b.balanceSummary
     }
 
     private class SharedPrefsPersistence(context: Context) : Persistence {
@@ -517,6 +618,9 @@ class SilentLoginShadowDiagnosticStore(
         private const val KEY_PAYLOAD_JSON = "silent_login_shadow_payload"
         const val DEFAULT_MAX_ENTRIES: Int = 100
         val DEFAULT_RETENTION_MS: Long = TimeUnit.HOURS.toMillis(24)
+        const val REASON_BALANCE_TIMEOUT_OR_PARSE_FAILURE = "timeout_or_parse_failure"
+        const val REASON_PAGE_LACKS_BALANCE_FIELDS = "page_lacks_balance_fields"
+        private const val MAX_SAFE_BALANCE_LENGTH = 48
 
         private val ALREADY_MASKED_CODE_REGEX = Regex("^[^•\\s]{1,4}••[^•\\s]{1,2}$")
         private val FULL_MAC_REGEX = Regex("\\b([0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}\\b")
@@ -560,6 +664,42 @@ class SilentLoginShadowDiagnosticStore(
             val clean = rawProvider?.trim().orEmpty()
             if (clean.isBlank() || NetworkIdentityNormalizer.isPortalUrlOrHost(clean)) return ""
             return sanitizeText(clean, secretCardCode = null).uppercase(Locale.ROOT)
+        }
+
+        fun sanitizeBalanceSummary(
+            balanceText: String?,
+            timeLeftText: String?,
+            secretCardCode: String? = null
+        ): String {
+            val safeBalance = sanitizeSingleBalanceLine(balanceText, secretCardCode)
+            val safeTime = sanitizeSingleBalanceLine(timeLeftText, secretCardCode)
+            val combined = when {
+                safeBalance.isNotBlank() && safeTime.isNotBlank() -> "$safeBalance • $safeTime"
+                safeBalance.isNotBlank() -> safeBalance
+                safeTime.isNotBlank() -> safeTime
+                else -> ""
+            }
+            return combined.take(MAX_SAFE_BALANCE_LENGTH).trim()
+        }
+
+        private fun sanitizeSingleBalanceLine(raw: String?, secretCardCode: String?): String {
+            val cleaned = sanitizeText(raw, secretCardCode)
+                .replace("[code-redacted]", "")
+                .replace("[secret-redacted]", "")
+                .replace("[cookie-redacted]", "")
+                .replace("[url-redacted]", "")
+                .replace("[blob-redacted]", "")
+                .replace(Regex("\\s+"), " ")
+                .trim()
+            if (cleaned.isBlank() || cleaned == "-" || cleaned == "•") return ""
+            return cleaned.take(MAX_SAFE_BALANCE_LENGTH).trim()
+        }
+
+        private fun normalizeNotAvailableReason(raw: String): String {
+            return when (raw.trim()) {
+                REASON_BALANCE_TIMEOUT_OR_PARSE_FAILURE -> REASON_BALANCE_TIMEOUT_OR_PARSE_FAILURE
+                else -> REASON_PAGE_LACKS_BALANCE_FIELDS
+            }
         }
 
         fun sanitizeText(raw: String?, secretCardCode: String? = null): String {

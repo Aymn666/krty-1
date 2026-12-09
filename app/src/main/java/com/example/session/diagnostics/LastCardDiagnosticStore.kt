@@ -70,7 +70,9 @@ class LastCardDiagnosticStore(
                 lastSaveMaskedCode = "",
                 wasPortalHostUsedAsProvider = false,
                 successEvidence = LastCardSuccessEvidence.UNKNOWN,
-                lastSaveRejectedReason = LastCardSaveRejectedReason.LEGACY_CACHE_CLEARED
+                lastSaveRejectedReason = LastCardSaveRejectedReason.LEGACY_CACHE_CLEARED,
+                lastSaveIdentitySource = LastCardIdentitySource.NONE,
+                lastSaveIdentityNote = ""
             )
         }
         recordEvent(
@@ -109,14 +111,14 @@ class LastCardDiagnosticStore(
         )
         val safeSessionProvider = sanitizeProvider(networkSessionProviderKey)
         val safePortalHost = sanitizeHostEvidence(portalHostEvidence)
-        if (safeSessionProvider.isNotBlank() || safePortalHost.isNotBlank()) {
-            updateSnapshot { current ->
-                current.copy(
-                    networkSessionProviderKey = safeSessionProvider.ifBlank { current.networkSessionProviderKey },
-                    portalHostEvidence = safePortalHost.ifBlank { current.portalHostEvidence },
-                    wasPortalHostUsedAsProvider = false
-                )
-            }
+        updateSnapshot { current ->
+            current.copy(
+                networkSessionProviderKey = safeSessionProvider.ifBlank { current.networkSessionProviderKey },
+                portalHostEvidence = safePortalHost.ifBlank { current.portalHostEvidence },
+                lastSaveIdentitySource = identitySource,
+                lastSaveIdentityNote = "",
+                wasPortalHostUsedAsProvider = false
+            )
         }
     }
 
@@ -137,6 +139,16 @@ class LastCardDiagnosticStore(
         val safeMasked = ensureMaskedCardCode(maskedCode)
         val safeSessionProvider = sanitizeProvider(networkSessionProviderKey)
         val safePortalHost = sanitizeHostEvidence(portalHostEvidence)
+        val snapshotNote = if (identitySource == LastCardIdentitySource.ATTEMPT_SNAPSHOT) {
+            "تم الحفظ عبر ATTEMPT_SNAPSHOT لأن NetworkSession كانت متأخرة (بديل مقبول وليس خطأ)"
+        } else {
+            ""
+        }
+        val eventReason = if (identitySource == LastCardIdentitySource.ATTEMPT_SNAPSHOT) {
+            "saved_via_attempt_snapshot_delayed_network_session"
+        } else {
+            null
+        }
         updateSnapshot { current ->
             val sameActiveProvider = current.bubbleProviderKey == safeProvider || current.bubbleProviderKey.isBlank()
             current.copy(
@@ -153,6 +165,8 @@ class LastCardDiagnosticStore(
                 wasPortalHostUsedAsProvider = false,
                 successEvidence = successEvidence,
                 lastSaveRejectedReason = LastCardSaveRejectedReason.NONE,
+                lastSaveIdentitySource = identitySource,
+                lastSaveIdentityNote = snapshotNote,
                 hasStoredKey = if (sameActiveProvider) true else current.hasStoredKey,
                 cardFound = if (sameActiveProvider) true else current.cardFound,
                 maskedCardCode = if (sameActiveProvider) safeMasked else current.maskedCardCode,
@@ -168,6 +182,7 @@ class LastCardDiagnosticStore(
                 identitySource = identitySource,
                 storedKey = safeKey,
                 maskedCode = safeMasked,
+                reason = eventReason,
                 portalHostEvidence = safePortalHost,
                 successEvidence = successEvidence,
                 rejectedReason = LastCardSaveRejectedReason.NONE
@@ -202,7 +217,9 @@ class LastCardDiagnosticStore(
                 networkSessionProviderKey = safeSessionProvider.ifBlank { current.networkSessionProviderKey },
                 portalHostEvidence = safePortalHost.ifBlank { current.portalHostEvidence },
                 wasPortalHostUsedAsProvider = false,
-                lastSaveRejectedReason = rejectedReason
+                lastSaveRejectedReason = rejectedReason,
+                lastSaveIdentitySource = identitySource,
+                lastSaveIdentityNote = ""
             )
         }
         recordEvent(
@@ -247,7 +264,9 @@ class LastCardDiagnosticStore(
                 networkSessionProviderKey = safeSessionProvider.ifBlank { current.networkSessionProviderKey },
                 portalHostEvidence = safePortalHost.ifBlank { current.portalHostEvidence },
                 wasPortalHostUsedAsProvider = false,
-                lastSaveRejectedReason = rejectedReason
+                lastSaveRejectedReason = rejectedReason,
+                lastSaveIdentitySource = identitySource,
+                lastSaveIdentityNote = ""
             )
         }
         if (emitEvent) {
@@ -294,7 +313,9 @@ class LastCardDiagnosticStore(
                 networkSessionProviderKey = safeSessionProvider.ifBlank { current.networkSessionProviderKey },
                 portalHostEvidence = safePortalHost.ifBlank { current.portalHostEvidence },
                 wasPortalHostUsedAsProvider = false,
-                lastSaveRejectedReason = rejectedReason
+                lastSaveRejectedReason = rejectedReason,
+                lastSaveIdentitySource = identitySource,
+                lastSaveIdentityNote = ""
             )
         }
         recordEvent(
@@ -489,6 +510,10 @@ class LastCardDiagnosticStore(
             append("Read source=").append(snap.readSource.name).append('\n')
             append("Disable reason=").append(snap.buttonDisableReason.ifBlank { "-" }).append('\n')
             append("Last save result=").append(snap.lastSaveResult.name).append('\n')
+            append("Identity source for save=").append(snap.lastSaveIdentitySource.name).append('\n')
+            if (snap.lastSaveIdentityNote.isNotBlank()) {
+                append("Save identity note=").append(snap.lastSaveIdentityNote).append('\n')
+            }
             append("Success evidence=").append(snap.successEvidence.name).append('\n')
             append("Last save rejected reason=").append(snap.lastSaveRejectedReason.name).append('\n')
             append("Last save skip reason=").append(snap.lastSaveSkipReason.orEmpty().ifBlank { "-" }).append("\n\n")
@@ -630,6 +655,10 @@ class LastCardDiagnosticStore(
             put("saveCode", diagSnapshot.lastSaveMaskedCode)
             put("succEv", diagSnapshot.successEvidence.name)
             put("rejReason", diagSnapshot.lastSaveRejectedReason.name)
+            put("saveIdSrc", diagSnapshot.lastSaveIdentitySource.name)
+            if (diagSnapshot.lastSaveIdentityNote.isNotBlank()) {
+                put("saveIdNote", diagSnapshot.lastSaveIdentityNote)
+            }
         }
         return JSONObject().apply {
             put("snapshot", snapObj)
@@ -686,6 +715,9 @@ class LastCardDiagnosticStore(
         val rejReason = runCatching {
             LastCardSaveRejectedReason.valueOf(obj.optString("rejReason", LastCardSaveRejectedReason.NONE.name))
         }.getOrDefault(LastCardSaveRejectedReason.NONE)
+        val saveIdSrc = runCatching {
+            LastCardIdentitySource.valueOf(obj.optString("saveIdSrc", LastCardIdentitySource.NONE.name))
+        }.getOrDefault(LastCardIdentitySource.NONE)
 
         return LastCardDiagnosticSnapshot(
             bubbleSsid = sanitizeText(obj.optString("bubbleSsid", "")),
@@ -709,7 +741,9 @@ class LastCardDiagnosticStore(
             lastSaveStoredKey = sanitizeText(obj.optString("saveKey", "")),
             lastSaveMaskedCode = ensureMaskedCardCode(obj.optString("saveCode", "")),
             successEvidence = successEv,
-            lastSaveRejectedReason = rejReason
+            lastSaveRejectedReason = rejReason,
+            lastSaveIdentitySource = saveIdSrc,
+            lastSaveIdentityNote = sanitizeText(obj.optString("saveIdNote", ""))
         )
     }
 
