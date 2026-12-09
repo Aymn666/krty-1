@@ -24,5 +24,7 @@ data class LoginDiagnosticEvent(
     val internetCheckPassed: Boolean? = null,
     val failureReason: LoginFailureReason? = null,
     val userMessage: String? = null,
-    val maskedCardCode: String
+    val maskedCardCode: String,
+    val alreadyAuthenticated: Boolean = false,
+    val shouldSaveLastCard: Boolean = true
 )

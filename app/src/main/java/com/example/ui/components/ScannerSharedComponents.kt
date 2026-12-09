@@ -920,10 +920,10 @@ fun SilentLoginStatusPill(
 
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
-                                        text = if (hasBalanceInfo) {
-                                            "✅ تم الاتصال بالشبكة"
-                                        } else {
-                                            "✅ تم الاتصال بالشبكة بنجاح"
+                                        text = when {
+                                            current.alreadyAuthenticated -> "✅ أنت مسجل دخول بالفعل على هذه الشبكة"
+                                            hasBalanceInfo -> "✅ تم الاتصال بالشبكة"
+                                            else -> "✅ تم الاتصال بالشبكة بنجاح"
                                         },
                                         style = MaterialTheme.typography.titleSmall,
                                         fontWeight = FontWeight.Bold,
@@ -937,12 +937,16 @@ fun SilentLoginStatusPill(
                                                 append(current.networkName)
                                                 append(" • ")
                                             }
-                                            append("الكود: ")
-                                            append(current.code)
+                                            if (current.alreadyAuthenticated) {
+                                                append("تم العثور على جلسة نشطة، لم يتم إدخال كرت جديد")
+                                            } else {
+                                                append("الكود: ")
+                                                append(current.code)
+                                            }
                                         },
                                         style = MaterialTheme.typography.labelSmall,
                                         color = Color.White.copy(alpha = 0.78f),
-                                        maxLines = 1,
+                                        maxLines = 2,
                                         overflow = TextOverflow.Ellipsis
                                     )
                                 }

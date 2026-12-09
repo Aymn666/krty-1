@@ -8,14 +8,14 @@ class SensitiveCardCode private constructor(
     private val rawCode: String
 ) {
     val masked: String
-        get() = CardCodeRedactor.mask(rawCode)
+        get() = if (rawCode.isEmpty()) "" else CardCodeRedactor.mask(rawCode)
 
     internal fun revealForSubmission(): String = rawCode
 
     internal fun redactIn(
         text: String,
         cardMasker: (String) -> String = CardCodeRedactor::mask
-    ): String = CardCodeRedactor.redactInText(text, rawCode, cardMasker)
+    ): String = if (rawCode.isEmpty()) text else CardCodeRedactor.redactInText(text, rawCode, cardMasker)
 
     override fun toString(): String = masked
 
@@ -33,5 +33,7 @@ class SensitiveCardCode private constructor(
             require(clean.isNotEmpty()) { "Card code must not be blank." }
             return SensitiveCardCode(clean)
         }
+
+        fun empty(): SensitiveCardCode = SensitiveCardCode("")
     }
 }

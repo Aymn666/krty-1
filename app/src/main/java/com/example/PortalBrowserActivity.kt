@@ -111,7 +111,10 @@ import com.example.service.CardDispatchCoordinator
 import com.example.service.OcrLiveStatusBanner
 import com.example.service.OverlayBubbleService
 import com.example.service.PortalSuccessNotificationHelper
+import com.example.service.SilentLoginAttemptShadowBridge
+import com.example.service.SilentPortalLoginService
 import com.example.session.LoginMode
+import com.example.session.LoginVerificationEvidence
 import com.example.session.NetworkIdentityNormalizer
 import com.example.session.diagnostics.LastCardDiagnosticStore
 import com.example.session.diagnostics.LastCardIdentitySource
@@ -215,7 +218,12 @@ class PortalBrowserActivity : ComponentActivity() {
         val hasBalanceData: Boolean = false,
         val failureReason: String = SilentLoginShadowDiagnosticStore.REASON_PAGE_LACKS_BALANCE_FIELDS,
         val lastCardDecision: com.example.data.local.PortalSaveVerificationDecision =
-            com.example.data.local.PortalSaveVerificationDecision(shouldSave = false)
+            com.example.data.local.PortalSaveVerificationDecision(shouldSave = false),
+        val alreadyAuthenticated: Boolean = false,
+        val evidences: Set<LoginVerificationEvidence> = emptySet(),
+        val hasStatusPage: Boolean = false,
+        val hasLogoutControl: Boolean = false,
+        val internetCheckPassed: Boolean? = null
     )
 
     companion object {
@@ -314,10 +322,24 @@ class PortalBrowserActivity : ComponentActivity() {
         ): PreviewBalanceExtractionResult {
             val knownStatusUrl = WifiPortalHelper.isBalanceOrStatusUrl(pageUrl)
             if (inspectorJson == null) {
+                val alreadyAuthWithoutDom = !wasCodeSubmitted && (knownStatusUrl || hasInternetCheckPassed)
+                val evidences = buildSet {
+                    if (alreadyAuthWithoutDom && knownStatusUrl) {
+                        add(LoginVerificationEvidence.ALREADY_AUTHENTICATED_STATUS_PAGE)
+                    }
+                    if (alreadyAuthWithoutDom && hasInternetCheckPassed) {
+                        add(LoginVerificationEvidence.ALREADY_AUTHENTICATED_INTERNET_ACCESS)
+                    }
+                }
                 return PreviewBalanceExtractionResult(
-                    isConfirmedLoginSuccess = knownStatusUrl && wasCodeSubmitted,
+                    isConfirmedLoginSuccess = (knownStatusUrl && wasCodeSubmitted) || alreadyAuthWithoutDom,
                     hasBalanceData = false,
-                    failureReason = SilentLoginShadowDiagnosticStore.REASON_BALANCE_TIMEOUT_OR_PARSE_FAILURE
+                    failureReason = SilentLoginShadowDiagnosticStore.REASON_BALANCE_TIMEOUT_OR_PARSE_FAILURE,
+                    alreadyAuthenticated = alreadyAuthWithoutDom,
+                    evidences = evidences,
+                    hasStatusPage = alreadyAuthWithoutDom && knownStatusUrl,
+                    hasLogoutControl = false,
+                    internetCheckPassed = if (hasInternetCheckPassed) true else null
                 )
             }
 
@@ -351,6 +373,35 @@ class PortalBrowserActivity : ComponentActivity() {
                 hasVerifiedInternetAccess = hasInternetCheckPassed
             )
             val lastCardDecision = LastCardByProviderStore.evaluatePortalLoginSuccessForSave(lastCardInput)
+
+            if (!wasCodeSubmitted) {
+                val alreadyAuthCheck = SilentPortalLoginService.evaluateAlreadyAuthenticatedState(
+                    wasActuallySubmitted = false,
+                    snap = inspectorJson,
+                    bodySnippet = bodySnippet,
+                    fallbackPageUrl = pageUrl,
+                    realInternetConfirmed = if (hasInternetCheckPassed) true else null
+                )
+                if (alreadyAuthCheck.isAlreadyAuthenticated) {
+                    val hasUsableBalance = alreadyAuthCheck.balanceText.isNotBlank() ||
+                        alreadyAuthCheck.timeLeftText.isNotBlank()
+                    return PreviewBalanceExtractionResult(
+                        isConfirmedLoginSuccess = true,
+                        balanceText = alreadyAuthCheck.balanceText,
+                        timeLeftText = alreadyAuthCheck.timeLeftText,
+                        statusDetails = alreadyAuthCheck.statusDetails,
+                        hasBalanceData = hasUsableBalance,
+                        failureReason = SilentLoginShadowDiagnosticStore.REASON_PAGE_LACKS_BALANCE_FIELDS,
+                        lastCardDecision = lastCardDecision,
+                        alreadyAuthenticated = true,
+                        evidences = alreadyAuthCheck.evidences,
+                        hasStatusPage = alreadyAuthCheck.hasStatusPage,
+                        hasLogoutControl = alreadyAuthCheck.hasLogoutControl,
+                        internetCheckPassed = alreadyAuthCheck.internetCheckPassed
+                    )
+                }
+            }
+
             val confirmedDecision = LastCardByProviderStore.evaluatePortalLoginSuccessForSave(
                 lastCardInput.copy(wasActuallySubmitted = true)
             )
@@ -377,20 +428,30 @@ class PortalBrowserActivity : ComponentActivity() {
                 statusDetails = if (isConfirmedSuccess) statusDetails else "",
                 hasBalanceData = hasUsableBalance,
                 failureReason = SilentLoginShadowDiagnosticStore.REASON_PAGE_LACKS_BALANCE_FIELDS,
-                lastCardDecision = lastCardDecision
+                lastCardDecision = lastCardDecision,
+                alreadyAuthenticated = false,
+                internetCheckPassed = if (hasInternetCheckPassed) true else null
             )
         }
 
         internal fun buildPreviewBalanceBannerText(
             balanceText: String,
-            timeLeftText: String
+            timeLeftText: String,
+            alreadyAuthenticated: Boolean = false
         ): String? {
-            if (balanceText.isBlank() && timeLeftText.isBlank()) return null
+            if (balanceText.isBlank() && timeLeftText.isBlank()) {
+                return if (alreadyAuthenticated) {
+                    "✅ أنت مسجل دخول بالفعل — الجلسة نشطة"
+                } else {
+                    null
+                }
+            }
             val parts = buildList {
                 if (balanceText.isNotBlank()) add("📦 الرصيد: $balanceText")
                 if (timeLeftText.isNotBlank()) add("⏳ الصلاحية: $timeLeftText")
             }
-            return "✅ تم تسجيل الدخول — ${parts.joinToString(" • ")}"
+            val prefix = if (alreadyAuthenticated) "✅ الجلسة نشطة — " else "✅ تم تسجيل الدخول — "
+            return "$prefix${parts.joinToString(" • ")}"
         }
 
         internal suspend fun handlePreviewConfirmedSuccessAndBalance(
@@ -401,12 +462,16 @@ class PortalBrowserActivity : ComponentActivity() {
             networkName: String,
             providerKey: String = "",
             attemptSeq: Int = 0,
+            attemptIdOverride: String? = null,
+            alreadyAuthenticated: Boolean = extractionResult.alreadyAuthenticated,
+            cardCodeToRedactOverride: String = "",
             notificationPoster: ((android.content.Context, Int, android.app.Notification) -> Unit)? = null
         ): Boolean {
             if (!extractionResult.isConfirmedLoginSuccess) return false
             val appContext = context.applicationContext
             val app = KartiApplication.fromOrNull(appContext)
             val cleanCode = cardCode?.trim().orEmpty()
+            val redactCode = cardCodeToRedactOverride.trim().ifBlank { cleanCode }
             val identity = LastCardByProviderStore.resolveLastCardIdentity(
                 context = appContext,
                 networkName,
@@ -432,12 +497,13 @@ class PortalBrowserActivity : ComponentActivity() {
                 balanceText = extractionResult.balanceText,
                 timeLeftText = extractionResult.timeLeftText,
                 loginMode = LoginMode.PREVIEW.name,
-                attemptId = if (attemptSeq > 0) "preview_$attemptSeq" else "preview",
+                attemptId = attemptIdOverride?.takeIf { it.isNotBlank() }
+                    ?: if (attemptSeq > 0) "preview_$attemptSeq" else "preview",
                 sessionId = identity.sessionId.ifBlank { "-" },
                 ssid = safeSsid,
                 providerKey = safeProvider,
                 portalHost = pageUrl,
-                cardCodeToRedact = cleanCode,
+                cardCodeToRedact = redactCode,
                 notAvailableReason = extractionResult.failureReason
             )
 
@@ -450,17 +516,103 @@ class PortalBrowserActivity : ComponentActivity() {
                 )
                 PortalSuccessNotificationHelper.postSuccessNotification(
                     context = appContext,
-                    title = "✅ تم الاتصال بالشبكة",
+                    title = if (alreadyAuthenticated) {
+                        "✅ أنت مسجل دخول بالفعل على هذه الشبكة"
+                    } else {
+                        "✅ تم الاتصال بالشبكة"
+                    },
                     balanceText = extractionResult.balanceText,
                     timeLeftText = extractionResult.timeLeftText,
                     networkName = safeSsid,
                     cardCode = cleanCode,
                     source = PortalSuccessNotificationHelper.NotificationSource.PREVIEW,
+                    alreadyAuthenticated = alreadyAuthenticated,
                     notificationPoster = notificationPoster
                 )
             }
 
             return hasUsableBalance
+        }
+
+        internal suspend fun handlePreviewAlreadyAuthenticatedObserved(
+            context: android.content.Context,
+            extractionResult: PreviewBalanceExtractionResult,
+            pageUrl: String,
+            unsubmittedCardCode: String?,
+            networkName: String,
+            providerKey: String = "",
+            attemptSeq: Int = 0,
+            notificationPoster: ((android.content.Context, Int, android.app.Notification) -> Unit)? = null
+        ): String? {
+            if (!extractionResult.isConfirmedLoginSuccess || !extractionResult.alreadyAuthenticated) {
+                return null
+            }
+            val appContext = context.applicationContext
+            val cleanUnsubmittedCode = unsubmittedCardCode?.trim().orEmpty()
+            val identity = LastCardByProviderStore.resolveLastCardIdentity(
+                context = appContext,
+                networkName,
+                allowDetectedCoordinatorFallback = true,
+                allowAttemptCandidatesWhenDisconnected = false,
+                portalUrlHint = pageUrl
+            )
+            val safeSsid = identity.ssid.ifBlank {
+                LastCardByProviderStore.cleanRawSsid(networkName)
+            }
+            val safeProvider = identity.providerKey.ifBlank {
+                providerKey.takeUnless { NetworkIdentityNormalizer.isPortalUrlOrHost(it) }
+                    ?.trim()
+                    ?.uppercase(Locale.ROOT)
+                    .orEmpty()
+                    .ifBlank { LastCardByProviderStore.getProviderKey(safeSsid) }
+            }
+            val hostEvidence = identity.portalHostEvidence.ifBlank {
+                NetworkIdentityNormalizer.extractPortalHostForEvidence(pageUrl)
+            }
+
+            // Strict no-save rule: clear pending card code and log explicit skip without writing Last Card.
+            CardDispatchCoordinator.clearPendingCode()
+
+            LastCardDiagnosticStore.getInstance(appContext).recordSaveSkippedAlreadyAuthenticatedNoSubmit(
+                ssid = safeSsid,
+                providerKey = safeProvider,
+                identitySource = identity.source,
+                storedKey = safeProvider.takeIf { it.isNotBlank() }
+                    ?.let { LastCardByProviderStore.codeKey(it) }.orEmpty(),
+                maskedCode = LastCardByProviderStore.maskCardCode(cleanUnsubmittedCode),
+                networkSessionProviderKey = identity.networkSessionProviderKey,
+                portalHostEvidence = hostEvidence
+            )
+
+            val recordedAttemptId = SilentLoginAttemptShadowBridge.onPreviewAlreadyAuthenticatedObserved(
+                context = appContext,
+                fixedSsid = safeSsid,
+                fixedProviderKey = safeProvider,
+                portalUrlOrHost = pageUrl,
+                balanceText = extractionResult.balanceText,
+                timeLeftText = extractionResult.timeLeftText,
+                statusDetails = extractionResult.statusDetails,
+                hasStatusPage = extractionResult.hasStatusPage,
+                hasLogoutControl = extractionResult.hasLogoutControl,
+                hasBalanceData = extractionResult.hasBalanceData,
+                internetCheckPassed = extractionResult.internetCheckPassed,
+                unsubmittedCardCode = cleanUnsubmittedCode
+            )
+
+            handlePreviewConfirmedSuccessAndBalance(
+                context = appContext,
+                extractionResult = extractionResult,
+                pageUrl = pageUrl,
+                cardCode = "",
+                networkName = safeSsid,
+                providerKey = safeProvider,
+                attemptSeq = attemptSeq,
+                attemptIdOverride = recordedAttemptId,
+                alreadyAuthenticated = true,
+                cardCodeToRedactOverride = cleanUnsubmittedCode,
+                notificationPoster = notificationPoster
+            )
+            return recordedAttemptId
         }
 
         internal fun saveVerifiedSubmissionLastCard(
@@ -600,6 +752,9 @@ private fun PortalBrowserScreen(
     var savedSuccessForCurrentSubmission by remember { mutableStateOf(false) }
     var hasRecordedBalanceForSubmission by remember { mutableStateOf(false) }
     var lastRecordedUnavailableSignature by remember { mutableStateOf("") }
+    var lastRecordedAlreadyAuthSignature by remember { mutableStateOf("") }
+    var lastUnsubmittedScannedCode by remember { mutableStateOf(initialPrefillCode) }
+    var isAlreadyAuthenticatedSession by remember { mutableStateOf(false) }
     var isOnBalancePage by remember { mutableStateOf(false) }
     var balancePromptDismissed by remember { mutableStateOf(false) }
     var portalErrorDetected by remember { mutableStateOf(false) }
@@ -632,9 +787,11 @@ private fun PortalBrowserScreen(
     LaunchedEffect(initialPrefillCode) {
         if (!initialPrefillCode.isNullOrBlank()) {
             pendingInjectionCode = initialPrefillCode
+            lastUnsubmittedScannedCode = initialPrefillCode
             injectionAttempts = 0
             portalErrorDetected = false
             isOnBalancePage = false
+            isAlreadyAuthenticatedSession = false
             balancePromptDismissed = false
             hasRecordedBalanceForSubmission = false
             lastRecordedUnavailableSignature = ""
@@ -706,9 +863,17 @@ private fun PortalBrowserScreen(
                 )
                 val decision = observation.lastCardDecision
 
+                // If user logged out and portal now presents a login form, clear already-authenticated mode
+                if (!hasSubmittedCode && json.optBoolean("hasLoginInput", false)) {
+                    isAlreadyAuthenticatedSession = false
+                    isOnBalancePage = false
+                    lastRecordedAlreadyAuthSignature = ""
+                }
+
                 if (decision.rejectedReason == LastCardSaveRejectedReason.PORTAL_ERROR_DETECTED && hasSubmittedCode) {
                     portalErrorDetected = true
                     isOnBalancePage = false
+                    isAlreadyAuthenticatedSession = false
                     statusBannerText = extractedError.ifBlank { alertMsg }.ifBlank {
                         "لم يتم قبول الكود — تأكد من الرقم أو امسح كرتاً آخر"
                     }
@@ -729,6 +894,36 @@ private fun PortalBrowserScreen(
                 if (observation.isConfirmedLoginSuccess) {
                     isOnBalancePage = true
                     portalErrorDetected = false
+
+                    if (observation.alreadyAuthenticated && !hasSubmittedCode) {
+                        isAlreadyAuthenticatedSession = true
+                        val alreadyBanner = PortalBrowserActivity.buildPreviewBalanceBannerText(
+                            balanceText = observation.balanceText,
+                            timeLeftText = observation.timeLeftText,
+                            alreadyAuthenticated = true
+                        )
+                        statusBannerText = alreadyBanner
+
+                        val alreadyAuthSig = "${pageUrl}_${lastUnsubmittedScannedCode.orEmpty()}"
+                        if (lastRecordedAlreadyAuthSignature != alreadyAuthSig) {
+                            lastRecordedAlreadyAuthSignature = alreadyAuthSig
+                            hasRecordedBalanceForSubmission = observation.hasBalanceData
+                            coroutineScope.launch {
+                                PortalBrowserActivity.handlePreviewAlreadyAuthenticatedObserved(
+                                    context = context.applicationContext,
+                                    extractionResult = observation,
+                                    pageUrl = pageUrl,
+                                    unsubmittedCardCode = lastUnsubmittedScannedCode,
+                                    networkName = networkName,
+                                    attemptSeq = submissionAttemptSeq
+                                )
+                            }
+                        }
+                        context.stopService(Intent(context, OverlayBubbleService::class.java))
+                        return@evaluateJavascript
+                    }
+
+                    isAlreadyAuthenticatedSession = false
                     val confirmedCode = submittedCardCode?.trim()
                     if (hasSubmittedCode && !confirmedCode.isNullOrBlank() && !savedSuccessForCurrentSubmission) {
                         savedSuccessForCurrentSubmission = true
@@ -877,8 +1072,10 @@ private fun PortalBrowserScreen(
                 savedSuccessForCurrentSubmission = false
                 hasRecordedBalanceForSubmission = false
                 lastRecordedUnavailableSignature = ""
+                isAlreadyAuthenticatedSession = false
                 portalErrorDetected = false
                 if (submitted) {
+                    lastUnsubmittedScannedCode = null
                     submissionAttemptSeq++
                     val identity = LastCardByProviderStore.resolveLastCardIdentity(
                         context = context.applicationContext,
@@ -913,6 +1110,7 @@ private fun PortalBrowserScreen(
                 pendingInjectionCode = null
                 CardDispatchCoordinator.copyToClipboard(context, code, showToast = false)
                 statusBannerText = "لم يُعثر على حقل الإدخال تلقائياً — تم نسخ الكود ($code)"
+                evaluatePortalState(wv)
             }
         }
     }
@@ -1198,7 +1396,8 @@ private fun PortalBrowserScreen(
                                             !liveUrl.equals(initialLoginUrl, ignoreCase = true)
                                         if (hasSubmittedCode ||
                                             WifiPortalHelper.isBalanceOrStatusUrl(liveUrl) ||
-                                            transitionedFromLogin
+                                            transitionedFromLogin ||
+                                            (!portalErrorDetected && pendingInjectionCode == null)
                                         ) {
                                             evaluatePortalState(view)
                                         }
@@ -1316,13 +1515,17 @@ private fun PortalBrowserScreen(
                             modifier = Modifier.size(22.dp)
                         )
                         Text(
-                            text = "تم تسجيل الدخول — صفحة الرصيد",
+                            text = if (isAlreadyAuthenticatedSession && !hasSubmittedCode) {
+                                "أنت مسجل دخول بالفعل — الجلسة نشطة"
+                            } else {
+                                "تم تسجيل الدخول — صفحة الرصيد"
+                            },
                             style = MaterialTheme.typography.titleMedium,
                             color = EmeraldPrimary
                         )
                     }
 
-                    if (!lastSubmittedCode.isNullOrBlank()) {
+                    if (!lastSubmittedCode.isNullOrBlank() && hasSubmittedCode) {
                         CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
                             Text(
                                 text = lastSubmittedCode!!,
@@ -1335,7 +1538,11 @@ private fun PortalBrowserScreen(
                     }
 
                     Text(
-                        text = "يمكنك متابعة قراءة تفاصيل الرصيد والوقت المتبقي على الصفحة، أو إغلاق النافذة الآن.",
+                        text = if (isAlreadyAuthenticatedSession && !hasSubmittedCode) {
+                            "هذه الشبكة مفعّلة مسبقاً، لم يتم إرسال كرت جديد ويمكنك متابعة تفاصيل الرصيد أو إغلاق النافذة."
+                        } else {
+                            "يمكنك متابعة قراءة تفاصيل الرصيد والوقت المتبقي على الصفحة، أو إغلاق النافذة الآن."
+                        },
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -1403,9 +1610,11 @@ private fun PortalBrowserScreen(
                     forceAutoClick = true
                     autoSubmitOnLock = false
                     pendingInjectionCode = code
+                    lastUnsubmittedScannedCode = code
                     injectionAttempts = 0
                     portalErrorDetected = false
                     isOnBalancePage = false
+                    isAlreadyAuthenticatedSession = false
                     balancePromptDismissed = false
                     showScannerOverlay = false
                 },

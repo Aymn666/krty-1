@@ -27,7 +27,11 @@ enum class LoginVerificationEvidence {
     LOGOUT_BUTTON_PRESENT,
     STATUS_URL_REDIRECT,
     BALANCE_OR_TIME_EXTRACTED,
-    REAL_INTERNET_CONFIRMED
+    REAL_INTERNET_CONFIRMED,
+    ALREADY_AUTHENTICATED_STATUS_PAGE,
+    ALREADY_AUTHENTICATED_LOGOUT_CONTROL,
+    ALREADY_AUTHENTICATED_BALANCE_FOUND,
+    ALREADY_AUTHENTICATED_INTERNET_ACCESS
 }
 
 /**
@@ -48,6 +52,25 @@ sealed interface LoginResult {
         init {
             require(evidences.isNotEmpty()) {
                 "LoginResult.Success requires at least one verified evidence."
+            }
+        }
+    }
+
+    data class AlreadyAuthenticated(
+        val maskedCardCode: String,
+        val ssid: String,
+        val providerKey: String,
+        val portalHost: String? = null,
+        val balanceText: String? = null,
+        val timeLeftText: String? = null,
+        val statusDetails: String? = null,
+        val evidences: Set<LoginVerificationEvidence>,
+        val cardSubmitted: Boolean = false,
+        val shouldSaveLastCard: Boolean = false
+    ) : LoginResult {
+        init {
+            require(evidences.isNotEmpty()) {
+                "LoginResult.AlreadyAuthenticated requires at least one verified evidence."
             }
         }
     }

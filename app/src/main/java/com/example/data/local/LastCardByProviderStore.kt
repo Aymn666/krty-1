@@ -114,6 +114,7 @@ object LastCardByProviderStore {
     private const val SAVE_DEDUPE_WINDOW_MS = 15_000L
     const val DEFAULT_SAVE_SESSION_WAIT_MS = 1_500L
     const val DEFAULT_SAVE_SESSION_POLL_MS = 250L
+    const val SKIP_REASON_ALREADY_AUTHENTICATED_NO_SUBMIT = "already_authenticated_without_submit"
 
     private data class CommittedAttemptFingerprint(
         val code: String,

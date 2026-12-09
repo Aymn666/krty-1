@@ -55,11 +55,14 @@ import com.example.data.local.LastCardByProviderStore
 import com.example.data.local.PortalSaveVerificationInput
 import com.example.data.local.SaveLastCardOutcome
 import com.example.session.LoginFailureReason
+import com.example.session.LoginVerificationEvidence
 import com.example.session.NetworkIdentityNormalizer
 import com.example.session.diagnostics.LastCardDiagnosticStore
 import com.example.session.diagnostics.LastCardIdentitySource
 import com.example.session.diagnostics.LastCardSaveRejectedReason
 import com.example.session.diagnostics.LastCardSuccessEvidence
+import com.example.session.diagnostics.SilentLoginShadowDiagnosticStore
+import java.util.Locale
 import com.example.ui.components.SilentLoginStatusPill
 import com.example.ui.theme.KartiTheme
 import com.example.utils.PermissionHelper
@@ -713,7 +716,7 @@ class SilentPortalLoginService :
                 }
             } else if (!isPageLoading) {
                 if (injectionAttempts >= 3) {
-                    // Check if the portal already opened a status page directly (e.g. MAC auto-login)
+                    // Check if the portal already opened an active session/status page directly (no login form needed)
                     lifecycleScope.launch {
                         if (cbSeq != attemptSeq) {
                             SilentLoginAttemptShadowBridge.onStaleCallbackObserved(
@@ -725,30 +728,29 @@ class SilentPortalLoginService :
                         }
                         val snap = evaluateInspectorOnce(wv)
                         val bodySnippet = evaluateVisibleBodySnippet(wv)
-                        val macDecision = if (snap != null) {
-                            LastCardByProviderStore.evaluatePortalLoginSuccessForSave(
-                                PortalSaveVerificationInput(
-                                    wasActuallySubmitted = true,
-                                    pageUrl = snap.optString("url", currentUrl),
-                                    hasLoginInput = snap.optBoolean("hasLoginInput", true),
-                                    bodyText = bodySnippet,
-                                    hasErrorKeywords = snap.optBoolean("hasErrorKeywords", false),
-                                    errorMessage = snap.optString("errorMessage", "").trim(),
-                                    alertMessage = snap.optString("alertMessage", "").trim(),
-                                    hasLogoutControl = snap.optBoolean("hasLogoutButton", false),
-                                    hasBalanceKeywords = snap.optBoolean("hasBalanceKeywords", false),
-                                    balanceText = WifiPortalHelper.formatExtractedBalance(
-                                        snap.optString("remainingBalanceRaw", "").trim()
-                                    ),
-                                    timeLeftText = WifiPortalHelper.formatExtractedTimeLeft(
-                                        snap.optString("remainingTimeRaw", "").trim()
-                                    ),
-                                    isKnownSuccessUrl = WifiPortalHelper.isBalanceOrStatusUrl(
-                                        snap.optString("url", currentUrl)
-                                    )
-                                )
+                        val initialCheck = evaluateAlreadyAuthenticatedState(
+                            wasActuallySubmitted = hasSubmittedCode,
+                            snap = snap,
+                            bodySnippet = bodySnippet,
+                            fallbackPageUrl = currentUrl
+                        )
+                        val loginInputVisible = snap?.optBoolean("hasLoginInput", false) == true
+                        val finalCheck = if (!initialCheck.isAlreadyAuthenticated &&
+                            !initialCheck.hasBlockingPortalError &&
+                            !loginInputVisible
+                        ) {
+                            val realInternet = WifiPortalHelper.checkRealInternetAccess(this@SilentPortalLoginService)
+                            lastObservedInternetCheckPassed = realInternet
+                            evaluateAlreadyAuthenticatedState(
+                                wasActuallySubmitted = hasSubmittedCode,
+                                snap = snap,
+                                bodySnippet = bodySnippet,
+                                fallbackPageUrl = currentUrl,
+                                realInternetConfirmed = realInternet
                             )
-                        } else null
+                        } else {
+                            initialCheck
+                        }
                         if (cbSeq != attemptSeq) {
                             SilentLoginAttemptShadowBridge.onStaleCallbackObserved(
                                 context = applicationContext,
@@ -765,16 +767,11 @@ class SilentPortalLoginService :
                             )
                             return@launch
                         }
-                        if (macDecision?.shouldSave == true) {
-                            SilentLoginAttemptShadowBridge.onVerifying(
-                                context = applicationContext,
-                                handle = cbHandle,
-                                currentServiceAttemptSeq = attemptSeq,
-                                movedAwayFromLogin = !(snap?.optBoolean("hasLoginInput", true) ?: true),
-                                internetCheckPassed = null,
-                                portalUrlOrHost = snap?.optString("url", currentUrl)
+                        if (finalCheck.isAlreadyAuthenticated) {
+                            handleAlreadyAuthenticated(
+                                check = finalCheck,
+                                inspectorSucceeded = snap != null
                             )
-                            verifyPostReloadState(wv, null)
                         } else {
                             CardDispatchCoordinator.copyToClipboard(
                                 this@SilentPortalLoginService,
@@ -1254,6 +1251,184 @@ class SilentPortalLoginService :
         }
     }
 
+    private fun handleAlreadyAuthenticated(
+        check: AlreadyAuthenticatedCheckResult,
+        inspectorSucceeded: Boolean = true
+    ) {
+        if (isTerminalState) {
+            SilentLoginAttemptShadowBridge.onTerminalCallbackIgnored(
+                context = applicationContext,
+                handle = currentShadowHandle,
+                stage = "handle_already_authenticated"
+            )
+            return
+        }
+        isTerminalState = true
+        sessionObserverJob?.cancel()
+        timeoutJob?.cancel()
+        reloadFlowJob?.cancel()
+        retryInjectJob?.cancel()
+
+        val attempt = currentAttemptSnapshot ?: freezeAttemptSnapshot(
+            context = applicationContext,
+            attemptId = attemptSeq,
+            cardCode = activeCode,
+            fallbackSsid = activeNetworkName
+        )
+        val fixedCode = attempt.fixedCardCode
+        val shadowHandle = currentShadowHandle
+        val boundSeq = attemptSeq
+        val portalUrl = check.pageUrl.ifBlank { currentUrl }
+
+        val resolvedIdentity = LastCardByProviderStore.resolveLastCardIdentity(
+            context = applicationContext,
+            attempt.latestResolvedSsid.ifBlank { attempt.fixedSsid },
+            allowDetectedCoordinatorFallback = true,
+            allowAttemptCandidatesWhenDisconnected = false,
+            portalUrlHint = portalUrl
+        )
+        val resolvedSsid = resolvedIdentity.ssid.ifBlank {
+            attempt.latestResolvedSsid.ifBlank { attempt.fixedSsid }
+        }
+        val resolvedProvider = resolvedIdentity.providerKey.ifBlank { attempt.fixedProviderKey }
+        val resolvedHostEvidence = resolvedIdentity.portalHostEvidence.ifBlank {
+            NetworkIdentityNormalizer.extractPortalHostForEvidence(portalUrl)
+        }
+        if (resolvedSsid.isNotBlank()) {
+            activeNetworkName = resolvedSsid
+        }
+
+        val hasBalanceInfo = check.balanceText.isNotBlank() || check.timeLeftText.isNotBlank()
+        val successTitle = "✅ أنت مسجل دخول بالفعل على هذه الشبكة"
+
+        // Strict no-save rule: never save Last Card or call markPortalLoginSuccess when submit did not occur.
+        CardDispatchCoordinator.clearPendingCode()
+
+        LastCardDiagnosticStore.getInstance(applicationContext).recordSaveSkippedAlreadyAuthenticatedNoSubmit(
+            ssid = resolvedSsid,
+            providerKey = resolvedProvider,
+            identitySource = if (resolvedIdentity.source != LastCardIdentitySource.NONE) {
+                resolvedIdentity.source
+            } else {
+                attempt.identitySource
+            },
+            storedKey = resolvedProvider.takeIf { it.isNotBlank() }
+                ?.let { LastCardByProviderStore.codeKey(it) }.orEmpty(),
+            maskedCode = LastCardByProviderStore.maskCardCode(fixedCode),
+            networkSessionProviderKey = resolvedIdentity.networkSessionProviderKey,
+            portalHostEvidence = resolvedHostEvidence
+        )
+
+        SilentLoginAttemptShadowBridge.onAlreadyAuthenticatedObserved(
+            context = applicationContext,
+            handle = shadowHandle,
+            currentServiceAttemptSeq = boundSeq,
+            portalUrlOrHost = portalUrl,
+            balanceText = check.balanceText,
+            timeLeftText = check.timeLeftText,
+            statusDetails = check.statusDetails,
+            hasStatusPage = check.hasStatusPage,
+            hasLogoutControl = check.hasLogoutControl,
+            hasBalanceData = check.hasBalanceData,
+            internetCheckPassed = check.internetCheckPassed,
+            cardCodeToRedact = fixedCode
+        )
+
+        val app = KartiApplication.fromOrNull(applicationContext)
+        CardDispatchCoordinator.updateSilentLoginState(
+            SilentLoginState.Success(
+                code = "",
+                networkName = resolvedSsid,
+                balanceText = check.balanceText,
+                timeLeftText = check.timeLeftText,
+                statusDetails = check.statusDetails,
+                alreadyAuthenticated = true
+            )
+        )
+        stopService(Intent(this, OverlayBubbleService::class.java))
+        startSilentForeground(
+            if (hasBalanceInfo) {
+                "الجلسة نشطة — الرصيد: ${check.balanceText.ifBlank { check.timeLeftText }}"
+            } else {
+                "تم العثور على جلسة نشطة، لم يتم إدخال كرت جديد"
+            }
+        )
+
+        saveAndFinalizeJob?.cancel()
+        saveAndFinalizeJob = lifecycleScope.launch {
+            if (boundSeq != attemptSeq) return@launch
+
+            if (hasBalanceInfo || check.hasStatusPage || check.hasLogoutControl) {
+                app?.silentLoginShadowDiagnosticStore?.recordBalanceObservation(
+                    balanceText = check.balanceText,
+                    timeLeftText = check.timeLeftText,
+                    loginMode = com.example.session.LoginMode.SILENT.name,
+                    attemptId = shadowHandle?.shadowAttemptId ?: "-",
+                    sessionId = attempt.fixedSessionId.ifBlank { resolvedIdentity.sessionId.ifBlank { "-" } },
+                    ssid = resolvedSsid,
+                    providerKey = resolvedProvider,
+                    portalHost = portalUrl,
+                    cardCodeToRedact = fixedCode,
+                    notAvailableReason = if (!inspectorSucceeded) {
+                        SilentLoginShadowDiagnosticStore.REASON_BALANCE_TIMEOUT_OR_PARSE_FAILURE
+                    } else {
+                        SilentLoginShadowDiagnosticStore.REASON_PAGE_LACKS_BALANCE_FIELDS
+                    }
+                )
+            }
+
+            if (hasBalanceInfo) {
+                app?.settingsDataStore?.saveLastBalanceInfo(
+                    balanceText = check.balanceText,
+                    timeLeftText = check.timeLeftText,
+                    networkName = resolvedSsid,
+                    cardCode = ""
+                )
+            }
+
+            PortalSuccessNotificationHelper.postSuccessNotification(
+                context = this@SilentPortalLoginService,
+                title = successTitle,
+                balanceText = check.balanceText,
+                timeLeftText = check.timeLeftText,
+                networkName = resolvedSsid,
+                cardCode = "",
+                source = PortalSuccessNotificationHelper.NotificationSource.SILENT,
+                alreadyAuthenticated = true
+            )
+
+            val vibrate = app?.settingsDataStore?.settingsFlow?.first()?.vibrationEnabled ?: true
+            if (vibrate) {
+                PermissionHelper.triggerSuccessVibration(this@SilentPortalLoginService)
+            }
+            if (!PermissionHelper.isOverlayGranted(this@SilentPortalLoginService)) {
+                val toastMsg = buildString {
+                    append(successTitle)
+                    append("\nتم العثور على جلسة نشطة، لم يتم إدخال كرت جديد")
+                    if (check.balanceText.isNotBlank()) {
+                        append("\n📦 رصيدك الحالي: ")
+                        append(check.balanceText)
+                    }
+                    if (check.timeLeftText.isNotBlank()) {
+                        append("\n⏳ الصلاحية المتبقية: ")
+                        append(check.timeLeftText)
+                    }
+                }
+                Toast.makeText(
+                    this@SilentPortalLoginService,
+                    toastMsg,
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+            autoFinishJob?.cancel()
+            autoFinishJob = launch {
+                delay(SUCCESS_DISMISS_DELAY_MS)
+                CardDispatchCoordinator.clearSilentLoginState()
+                stopSelf()
+            }
+        }
+    }
+
     private fun handleError(
         message: String,
         explicitReason: LoginFailureReason = LoginFailureReason.UNKNOWN
@@ -1441,6 +1616,178 @@ class SilentPortalLoginService :
                 )
             }
         }
+
+        internal data class AlreadyAuthenticatedCheckResult(
+            val isAlreadyAuthenticated: Boolean,
+            val pageUrl: String = "",
+            val balanceText: String = "",
+            val timeLeftText: String = "",
+            val statusDetails: String = "",
+            val hasStatusPage: Boolean = false,
+            val hasLogoutControl: Boolean = false,
+            val hasBalanceData: Boolean = false,
+            val internetCheckPassed: Boolean? = null,
+            val hasBlockingPortalError: Boolean = false
+        ) {
+            val evidences: Set<LoginVerificationEvidence>
+                get() = buildSet {
+                    if (hasStatusPage) add(LoginVerificationEvidence.ALREADY_AUTHENTICATED_STATUS_PAGE)
+                    if (hasLogoutControl) add(LoginVerificationEvidence.ALREADY_AUTHENTICATED_LOGOUT_CONTROL)
+                    if (hasBalanceData) add(LoginVerificationEvidence.ALREADY_AUTHENTICATED_BALANCE_FOUND)
+                    if (internetCheckPassed == true) add(LoginVerificationEvidence.ALREADY_AUTHENTICATED_INTERNET_ACCESS)
+                }
+        }
+
+        private val REAL_PORTAL_REJECTION_PHRASES = listOf(
+            "غير صحيح",
+            "خاطئ",
+            "خطأ",
+            "غير صالح",
+            "غير موجود",
+            "منتهي",
+            "منتهية",
+            "انتهى",
+            "انتهت",
+            "نفاد",
+            "نفذ",
+            "نفذت",
+            "مستنفد",
+            "استنفذ",
+            "لا يوجد رصيد",
+            "رصيدك نفذ",
+            "رصيدك غير كافي",
+            "رصيدك لا يكفي",
+            "رصيدك منتهي",
+            "مستخدم حاليا",
+            "مستخدم حالياً",
+            "تم استخدام",
+            "جهاز آخر",
+            "جهاز اخر",
+            "محظور",
+            "موقوف",
+            "معطل",
+            "مرفوض",
+            "فشل",
+            "invalid",
+            "expired",
+            "wrong",
+            "not found",
+            "already in use",
+            "another device",
+            "simultaneous",
+            "no credit",
+            "out of credit",
+            "insufficient credit",
+            "limit reached",
+            "uptime limit",
+            "traffic limit",
+            "session limit",
+            "disabled",
+            "denied",
+            "blocked",
+            "failed",
+            "incorrect"
+        )
+
+        private val ACTIVE_SESSION_POSITIVE_PHRASES = listOf(
+            "already logged",
+            "already connected",
+            "logged in",
+            "you are logged in",
+            "active session",
+            "تم تسجيل الدخول",
+            "مسجل دخول",
+            "متصل بالفعل",
+            "جلسة نشطة",
+            "أنت متصل"
+        )
+
+        internal fun evaluateAlreadyAuthenticatedState(
+            wasActuallySubmitted: Boolean,
+            snap: JSONObject?,
+            bodySnippet: String = "",
+            fallbackPageUrl: String = "",
+            realInternetConfirmed: Boolean? = null
+        ): AlreadyAuthenticatedCheckResult {
+            val pageUrl = snap?.optString("url", fallbackPageUrl).orEmpty().ifBlank { fallbackPageUrl }
+            if (wasActuallySubmitted) {
+                return AlreadyAuthenticatedCheckResult(
+                    isAlreadyAuthenticated = false,
+                    pageUrl = pageUrl,
+                    internetCheckPassed = realInternetConfirmed
+                )
+            }
+
+            val loginInputVisible = snap?.optBoolean("hasLoginInput", true) == true
+            if (loginInputVisible) {
+                return AlreadyAuthenticatedCheckResult(
+                    isAlreadyAuthenticated = false,
+                    pageUrl = pageUrl,
+                    internetCheckPassed = realInternetConfirmed
+                )
+            }
+
+            val hasLogoutControl = snap?.optBoolean("hasLogoutButton", false) ?: false
+            val hasBalanceKeywords = snap?.optBoolean("hasBalanceKeywords", false) ?: false
+            val jsHasErrorKeywords = snap?.optBoolean("hasErrorKeywords", false) ?: false
+            val errorMessage = snap?.optString("errorMessage", "")?.trim().orEmpty()
+            val alertMessage = snap?.optString("alertMessage", "")?.trim().orEmpty()
+            val statusDetails = snap?.optString("statusDetails", "")?.trim().orEmpty()
+            val balanceText = WifiPortalHelper.formatExtractedBalance(
+                snap?.optString("remainingBalanceRaw", "")?.trim().orEmpty()
+            )
+            val timeLeftText = WifiPortalHelper.formatExtractedTimeLeft(
+                snap?.optString("remainingTimeRaw", "")?.trim().orEmpty()
+            )
+            val isKnownStatusUrl = WifiPortalHelper.isBalanceOrStatusUrl(pageUrl)
+
+            val combinedLower = listOf(errorMessage, alertMessage, bodySnippet)
+                .joinToString(" ")
+                .lowercase(Locale.ROOT)
+            val errorMessageLower = errorMessage.lowercase(Locale.ROOT)
+            val hasExplicitRejectionPhrase = REAL_PORTAL_REJECTION_PHRASES.any { combinedLower.contains(it) }
+            val hasActiveSessionPhrase = ACTIVE_SESSION_POSITIVE_PHRASES.any { combinedLower.contains(it) }
+            val errorMessageIsActiveSessionOnly = errorMessage.isNotBlank() &&
+                ACTIVE_SESSION_POSITIVE_PHRASES.any { errorMessageLower.contains(it) } &&
+                !REAL_PORTAL_REJECTION_PHRASES.any { errorMessageLower.contains(it) }
+
+            val hasBlockingError = alertMessage.isNotBlank() ||
+                hasExplicitRejectionPhrase ||
+                (errorMessage.isNotBlank() && !errorMessageIsActiveSessionOnly) ||
+                (jsHasErrorKeywords && !hasLogoutControl && !isKnownStatusUrl &&
+                    balanceText.isBlank() && timeLeftText.isBlank() &&
+                    !hasActiveSessionPhrase && realInternetConfirmed != true)
+
+            if (hasBlockingError) {
+                return AlreadyAuthenticatedCheckResult(
+                    isAlreadyAuthenticated = false,
+                    pageUrl = pageUrl,
+                    internetCheckPassed = realInternetConfirmed,
+                    hasBlockingPortalError = true
+                )
+            }
+
+            val hasBalanceData = balanceText.isNotBlank() || timeLeftText.isNotBlank()
+            val hasStatusPage = isKnownStatusUrl ||
+                hasActiveSessionPhrase ||
+                statusDetails.isNotBlank() ||
+                (hasBalanceKeywords && (hasLogoutControl || hasBalanceData))
+
+            val temp = AlreadyAuthenticatedCheckResult(
+                isAlreadyAuthenticated = false,
+                pageUrl = pageUrl,
+                balanceText = balanceText,
+                timeLeftText = timeLeftText,
+                statusDetails = statusDetails,
+                hasStatusPage = hasStatusPage,
+                hasLogoutControl = hasLogoutControl,
+                hasBalanceData = hasBalanceData,
+                internetCheckPassed = realInternetConfirmed,
+                hasBlockingPortalError = false
+            )
+            val hasAnyStrongEvidence = temp.evidences.isNotEmpty()
+            return temp.copy(isAlreadyAuthenticated = hasAnyStrongEvidence)
+        }
     }
 }
 
@@ -1477,7 +1824,8 @@ internal object PortalSuccessNotificationHelper {
         balanceText: String,
         timeLeftText: String,
         networkName: String,
-        cardCode: String
+        cardCode: String,
+        alreadyAuthenticated: Boolean = false
     ): Notification {
         val appContext = context.applicationContext
         val cleanCode = cardCode.trim()
@@ -1494,12 +1842,17 @@ internal object PortalSuccessNotificationHelper {
         val summaryLine = when {
             balanceText.isNotBlank() -> "📦 رصيدك الحالي: $balanceText"
             timeLeftText.isNotBlank() -> "⏳ الصلاحية المتبقية: $timeLeftText"
+            alreadyAuthenticated -> "تم العثور على جلسة نشطة، لم يتم إدخال كرت جديد"
             cleanCode.isNotBlank() -> "الكود: $cleanCode"
             else -> "تم تسجيل الدخول بنجاح"
         }
 
         val expandedBody = buildString {
+            if (alreadyAuthenticated) {
+                append("تم العثور على جلسة نشطة، لم يتم إدخال كرت جديد")
+            }
             if (balanceText.isNotBlank()) {
+                if (isNotEmpty()) append('\n')
                 append("📦 رصيدك الحالي: ")
                 append(balanceText)
             }
@@ -1520,7 +1873,7 @@ internal object PortalSuccessNotificationHelper {
                 } else {
                     append("تم تسجيل الدخول وعرض تفاصيل الرصيد")
                 }
-            } else if (cleanCode.isNotBlank()) {
+            } else if (!alreadyAuthenticated && cleanCode.isNotBlank()) {
                 append('\n')
                 append("الكود: ")
                 append(cleanCode)
@@ -1550,6 +1903,7 @@ internal object PortalSuccessNotificationHelper {
         networkName: String,
         cardCode: String,
         source: NotificationSource,
+        alreadyAuthenticated: Boolean = false,
         timeProvider: () -> Long = { System.currentTimeMillis() },
         notificationPoster: ((android.content.Context, Int, Notification) -> Unit)? = null
     ): Boolean {
@@ -1562,7 +1916,8 @@ internal object PortalSuccessNotificationHelper {
             cleanCode,
             cleanNet,
             cleanBalance,
-            cleanTime
+            cleanTime,
+            if (alreadyAuthenticated) "already_auth" else "submitted"
         ).joinToString("|")
 
         val now = timeProvider()
@@ -1600,7 +1955,8 @@ internal object PortalSuccessNotificationHelper {
             balanceText = cleanBalance,
             timeLeftText = cleanTime,
             networkName = cleanNet,
-            cardCode = cleanCode
+            cardCode = cleanCode,
+            alreadyAuthenticated = alreadyAuthenticated
         )
 
         return if (notificationPoster != null) {

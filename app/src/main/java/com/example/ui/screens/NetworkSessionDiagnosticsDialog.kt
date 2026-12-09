@@ -724,6 +724,7 @@ private fun LastCardDiagnosticEventCard(
         LastCardDiagnosticEventType.LAST_CARD_BUBBLE_REFRESH -> CyanSecondary
         LastCardDiagnosticEventType.LAST_CARD_SAVE_SKIPPED_NO_CODE,
         LastCardDiagnosticEventType.LAST_CARD_SAVE_SKIPPED_NO_NETWORK,
+        LastCardDiagnosticEventType.LAST_CARD_SAVE_SKIPPED_ALREADY_AUTHENTICATED_NO_SUBMIT,
         LastCardDiagnosticEventType.LAST_CARD_SAVE_REJECTED,
         LastCardDiagnosticEventType.LAST_CARD_READ_NOT_FOUND -> AmberWarning
         LastCardDiagnosticEventType.LAST_CARD_SAVE_FAILED -> MaterialTheme.colorScheme.error
@@ -999,6 +1000,10 @@ private fun SilentLoginShadowSnapshotCard(
             )
             SnapshotRow("Failure reason", snapshot.failureReason.ifBlank { "-" })
             SnapshotRow("Final result", snapshot.finalResult.ifBlank { "-" })
+            SnapshotRow("Already authenticated", if (snapshot.alreadyAuthenticated) "نعم" else "لا")
+            SnapshotRow("Card submitted", if (snapshot.submitClicked) "نعم" else "لا")
+            SnapshotRow("Should save last card", if (snapshot.shouldSaveLastCard) "نعم" else "لا")
+            SnapshotRow("Reason", snapshot.reason.ifBlank { "-" })
             SnapshotRow("Balance (منقح)", snapshot.balanceSummary.ifBlank { "-" })
             SnapshotRow("Card (مخفي)", snapshot.maskedCardCode.ifBlank { "-" })
         }
@@ -1011,8 +1016,11 @@ private fun SilentLoginShadowEventCard(
 ) {
     val accent = when (event.eventType) {
         SilentLoginShadowEventType.SUCCESS_OBSERVED,
+        SilentLoginShadowEventType.ALREADY_AUTHENTICATED_DETECTED,
         SilentLoginShadowEventType.BALANCE_EXTRACTED -> EmeraldPrimary
         SilentLoginShadowEventType.SUCCESS_OBSERVED_WITH_WEAK_EVIDENCE,
+        SilentLoginShadowEventType.CARD_NOT_SUBMITTED,
+        SilentLoginShadowEventType.LAST_CARD_SAVE_SKIPPED_ALREADY_AUTHENTICATED_NO_SUBMIT,
         SilentLoginShadowEventType.START_REJECTED_ACTIVE_ATTEMPT,
         SilentLoginShadowEventType.STALE_CALLBACK_REJECTED,
         SilentLoginShadowEventType.TERMINAL_CALLBACK_IGNORED,
@@ -1052,7 +1060,7 @@ private fun SilentLoginShadowEventCard(
             if (event.balanceSummary.isNotBlank()) EventLine("Balance", event.balanceSummary)
             EventLine(
                 "Flags",
-                "form=${event.formDetected}, filled=${event.codeFilled}, submit=${event.submitClicked}, moved=${event.movedAwayFromLogin}"
+                "form=${event.formDetected}, filled=${event.codeFilled}, submit=${event.submitClicked}, moved=${event.movedAwayFromLogin}, alreadyAuth=${event.alreadyAuthenticated}, saveLast=${event.shouldSaveLastCard}"
             )
             if (event.verificationEvidences.isNotEmpty()) {
                 EventLine("Evidence", event.verificationEvidences.joinToString(", "))

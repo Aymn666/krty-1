@@ -26,12 +26,16 @@ enum class LoginAttemptState(
     SUBMITTING(recommendedTimeoutMs = 10_000L),
     VERIFYING(recommendedTimeoutMs = 15_000L),
     SUCCESS,
+    ALREADY_AUTHENTICATED,
     FAILURE,
     NEEDS_USER_ACTION,
     CANCELLED;
 
     val isTerminal: Boolean
-        get() = this == SUCCESS || this == FAILURE || this == CANCELLED
+        get() = this == SUCCESS ||
+            this == ALREADY_AUTHENTICATED ||
+            this == FAILURE ||
+            this == CANCELLED
 
     val isActive: Boolean
         get() = this != IDLE && !isTerminal
@@ -42,12 +46,14 @@ enum class LoginAttemptState(
             IDLE -> next == PREPARING || next == CANCELLED
             PREPARING -> next == LOADING_PORTAL ||
                 next == FORM_DETECTED ||
+                next == ALREADY_AUTHENTICATED ||
                 next == NEEDS_USER_ACTION ||
                 next == FAILURE ||
                 next == CANCELLED
             LOADING_PORTAL -> next == FORM_DETECTED ||
                 next == SUBMITTING ||
                 next == VERIFYING ||
+                next == ALREADY_AUTHENTICATED ||
                 next == NEEDS_USER_ACTION ||
                 next == FAILURE ||
                 next == CANCELLED
@@ -60,6 +66,7 @@ enum class LoginAttemptState(
                 next == FAILURE ||
                 next == CANCELLED
             VERIFYING -> next == SUCCESS ||
+                next == ALREADY_AUTHENTICATED ||
                 next == NEEDS_USER_ACTION ||
                 next == FAILURE ||
                 next == CANCELLED
@@ -68,9 +75,10 @@ enum class LoginAttemptState(
                 next == SUBMITTING ||
                 next == VERIFYING ||
                 next == SUCCESS ||
+                next == ALREADY_AUTHENTICATED ||
                 next == FAILURE ||
                 next == CANCELLED
-            SUCCESS, FAILURE, CANCELLED -> false
+            SUCCESS, ALREADY_AUTHENTICATED, FAILURE, CANCELLED -> false
         }
     }
 }

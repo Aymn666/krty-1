@@ -624,6 +624,327 @@ internal object SilentLoginAttemptShadowBridge {
         }
     }
 
+    fun onAlreadyAuthenticatedObserved(
+        context: Context?,
+        handle: ShadowAttemptHandle?,
+        currentServiceAttemptSeq: Long,
+        portalUrlOrHost: String? = null,
+        balanceText: String = "",
+        timeLeftText: String = "",
+        statusDetails: String = "",
+        hasStatusPage: Boolean = false,
+        hasLogoutControl: Boolean = false,
+        hasBalanceData: Boolean = false,
+        internetCheckPassed: Boolean? = null,
+        cardCodeToRedact: String = "",
+        timeProvider: () -> Long = { System.currentTimeMillis() },
+        logger: (String) -> Unit = ::debugLog
+    ) {
+        val deps = resolveDependenciesOrNull(context, logger = logger) ?: return
+        onAlreadyAuthenticatedObservedWithDeps(
+            deps = deps,
+            handle = handle,
+            currentServiceAttemptSeq = currentServiceAttemptSeq,
+            portalUrlOrHost = portalUrlOrHost,
+            balanceText = balanceText,
+            timeLeftText = timeLeftText,
+            statusDetails = statusDetails,
+            hasStatusPage = hasStatusPage,
+            hasLogoutControl = hasLogoutControl,
+            hasBalanceData = hasBalanceData,
+            internetCheckPassed = internetCheckPassed,
+            cardCodeToRedact = cardCodeToRedact,
+            timeProvider = timeProvider,
+            logger = logger
+        )
+    }
+
+    fun onAlreadyAuthenticatedObservedWithDeps(
+        deps: ShadowDependencies,
+        handle: ShadowAttemptHandle?,
+        currentServiceAttemptSeq: Long,
+        portalUrlOrHost: String? = null,
+        balanceText: String = "",
+        timeLeftText: String = "",
+        statusDetails: String = "",
+        hasStatusPage: Boolean = false,
+        hasLogoutControl: Boolean = false,
+        hasBalanceData: Boolean = false,
+        internetCheckPassed: Boolean? = null,
+        cardCodeToRedact: String = "",
+        timeProvider: () -> Long = { System.currentTimeMillis() },
+        logger: (String) -> Unit = ::debugLog
+    ) {
+        runCatching {
+            val current = validateBoundAttempt(
+                deps = deps,
+                handle = handle,
+                currentServiceAttemptSeq = currentServiceAttemptSeq,
+                stage = "already_authenticated",
+                timeProvider = timeProvider
+            ) ?: return@runCatching
+
+            val safeHost = SilentLoginShadowDiagnosticStore.sanitizePortalHost(portalUrlOrHost).ifBlank { null }
+            val evidences = buildAlreadyAuthenticatedEvidences(
+                hasStatusPage = hasStatusPage,
+                hasLogoutControl = hasLogoutControl,
+                hasBalanceData = hasBalanceData || balanceText.isNotBlank() || timeLeftText.isNotBlank(),
+                internetCheckPassed = internetCheckPassed
+            )
+            if (evidences.isEmpty()) {
+                deps.diagnosticStore.recordEvent(
+                    event = buildEvent(
+                        timestamp = timeProvider(),
+                        type = SilentLoginShadowEventType.SHADOW_SKIPPED,
+                        attempt = current,
+                        portalHostOverride = safeHost.orEmpty(),
+                        reason = "already_authenticated_no_evidence"
+                    ),
+                    secretCardCode = cardCodeToRedact
+                )
+                return@runCatching
+            }
+
+            if (!current.state.canTransitionTo(LoginAttemptState.ALREADY_AUTHENTICATED)) {
+                deps.diagnosticStore.recordEvent(
+                    event = buildEvent(
+                        timestamp = timeProvider(),
+                        type = SilentLoginShadowEventType.SHADOW_SKIPPED,
+                        attempt = current,
+                        portalHostOverride = safeHost.orEmpty(),
+                        reason = "already_authenticated_disallowed_from_${current.state.name}"
+                    ),
+                    secretCardCode = cardCodeToRedact
+                )
+                return@runCatching
+            }
+
+            val completed = deps.manager.completeAlreadyAuthenticated(
+                attemptId = current.attemptId,
+                evidences = evidences,
+                balanceText = balanceText.ifBlank { null },
+                timeLeftText = timeLeftText.ifBlank { null },
+                statusDetails = statusDetails.ifBlank { null },
+                portalHost = safeHost,
+                internetCheckPassed = internetCheckPassed
+            )
+            if (completed) {
+                val updated = deps.manager.currentAttempt.value ?: return@runCatching
+                deps.diagnosticStore.updateSnapshotFromAttempt(updated)
+                val ts = updated.finishedAt ?: timeProvider()
+                deps.diagnosticStore.recordEvent(
+                    event = buildEvent(
+                        timestamp = ts,
+                        type = SilentLoginShadowEventType.ALREADY_AUTHENTICATED_DETECTED,
+                        attempt = updated,
+                        finalResult = "ALREADY_AUTHENTICATED",
+                        reason = LoginAttemptManager.ALREADY_AUTHENTICATED_REASON_AR
+                    ),
+                    secretCardCode = cardCodeToRedact
+                )
+                if (updated.maskedCardCode.isNotBlank() || cardCodeToRedact.isNotBlank()) {
+                    deps.diagnosticStore.recordEvent(
+                        event = buildEvent(
+                            timestamp = ts,
+                            type = SilentLoginShadowEventType.CARD_NOT_SUBMITTED,
+                            attempt = updated,
+                            finalResult = "ALREADY_AUTHENTICATED",
+                            reason = LoginAttemptManager.ALREADY_AUTHENTICATED_REASON_AR
+                        ),
+                        secretCardCode = cardCodeToRedact
+                    )
+                }
+                deps.diagnosticStore.recordEvent(
+                    event = buildEvent(
+                        timestamp = ts,
+                        type = SilentLoginShadowEventType.LAST_CARD_SAVE_SKIPPED_ALREADY_AUTHENTICATED_NO_SUBMIT,
+                        attempt = updated,
+                        finalResult = "ALREADY_AUTHENTICATED",
+                        reason = "already_authenticated_without_submit"
+                    ),
+                    secretCardCode = cardCodeToRedact
+                )
+                logger(
+                    "already_authenticated id=${SilentLoginShadowDiagnosticStore.shortenId(updated.attemptId)} " +
+                        "provider=${updated.providerKey} saveLast=false"
+                )
+            }
+        }.onFailure { error ->
+            containError(deps, "onAlreadyAuthenticatedObserved", error, timeProvider, logger)
+        }
+    }
+
+    fun onPreviewAlreadyAuthenticatedObserved(
+        context: Context?,
+        fixedSsid: String = "",
+        fixedProviderKey: String = "",
+        portalUrlOrHost: String? = null,
+        balanceText: String = "",
+        timeLeftText: String = "",
+        statusDetails: String = "",
+        hasStatusPage: Boolean = false,
+        hasLogoutControl: Boolean = false,
+        hasBalanceData: Boolean = false,
+        internetCheckPassed: Boolean? = null,
+        unsubmittedCardCode: String = "",
+        timeProvider: () -> Long = { System.currentTimeMillis() },
+        logger: (String) -> Unit = ::debugLog
+    ): String? {
+        val deps = resolveDependenciesOrNull(context, logger = logger) ?: return null
+        return onPreviewAlreadyAuthenticatedObservedWithDeps(
+            deps = deps,
+            fixedSsid = fixedSsid,
+            fixedProviderKey = fixedProviderKey,
+            portalUrlOrHost = portalUrlOrHost,
+            balanceText = balanceText,
+            timeLeftText = timeLeftText,
+            statusDetails = statusDetails,
+            hasStatusPage = hasStatusPage,
+            hasLogoutControl = hasLogoutControl,
+            hasBalanceData = hasBalanceData,
+            internetCheckPassed = internetCheckPassed,
+            unsubmittedCardCode = unsubmittedCardCode,
+            timeProvider = timeProvider,
+            logger = logger
+        )
+    }
+
+    fun onPreviewAlreadyAuthenticatedObservedWithDeps(
+        deps: ShadowDependencies,
+        fixedSsid: String = "",
+        fixedProviderKey: String = "",
+        portalUrlOrHost: String? = null,
+        balanceText: String = "",
+        timeLeftText: String = "",
+        statusDetails: String = "",
+        hasStatusPage: Boolean = false,
+        hasLogoutControl: Boolean = false,
+        hasBalanceData: Boolean = false,
+        internetCheckPassed: Boolean? = null,
+        unsubmittedCardCode: String = "",
+        timeProvider: () -> Long = { System.currentTimeMillis() },
+        logger: (String) -> Unit = ::debugLog
+    ): String? {
+        return runCatching {
+            val evidences = buildAlreadyAuthenticatedEvidences(
+                hasStatusPage = hasStatusPage,
+                hasLogoutControl = hasLogoutControl,
+                hasBalanceData = hasBalanceData || balanceText.isNotBlank() || timeLeftText.isNotBlank(),
+                internetCheckPassed = internetCheckPassed
+            )
+            if (evidences.isEmpty()) return@runCatching null
+
+            val session = resolveSessionForAttemptStart(
+                repositorySession = deps.sessionRepository.currentSession.value,
+                fixedSsid = fixedSsid,
+                fixedProviderKey = fixedProviderKey,
+                portalUrlOrHost = portalUrlOrHost
+            )
+            val safeHost = SilentLoginShadowDiagnosticStore.sanitizePortalHost(portalUrlOrHost)
+                .ifBlank { SilentLoginShadowDiagnosticStore.sanitizePortalHost(session.gatewayHost) }
+                .ifBlank { null }
+
+            when (
+                val result = deps.manager.recordAlreadyAuthenticatedSession(
+                    session = session,
+                    mode = LoginMode.PREVIEW,
+                    evidences = evidences,
+                    cardCode = unsubmittedCardCode.trim().takeIf { it.isNotEmpty() },
+                    portalHost = safeHost,
+                    balanceText = balanceText.ifBlank { null },
+                    timeLeftText = timeLeftText.ifBlank { null },
+                    statusDetails = statusDetails.ifBlank { null },
+                    internetCheckPassed = internetCheckPassed,
+                    policy = ActiveAttemptPolicy.REJECT_NEW
+                )
+            ) {
+                is StartAttemptResult.Started -> {
+                    val recorded = result.attempt
+                    deps.diagnosticStore.updateSnapshotFromAttempt(recorded)
+                    val ts = recorded.finishedAt ?: timeProvider()
+                    deps.diagnosticStore.recordEvent(
+                        event = buildEvent(
+                            timestamp = ts,
+                            type = SilentLoginShadowEventType.ALREADY_AUTHENTICATED_DETECTED,
+                            attempt = recorded,
+                            finalResult = "ALREADY_AUTHENTICATED",
+                            reason = LoginAttemptManager.ALREADY_AUTHENTICATED_REASON_AR
+                        ),
+                        secretCardCode = unsubmittedCardCode
+                    )
+                    if (unsubmittedCardCode.isNotBlank()) {
+                        deps.diagnosticStore.recordEvent(
+                            event = buildEvent(
+                                timestamp = ts,
+                                type = SilentLoginShadowEventType.CARD_NOT_SUBMITTED,
+                                attempt = recorded,
+                                finalResult = "ALREADY_AUTHENTICATED",
+                                reason = LoginAttemptManager.ALREADY_AUTHENTICATED_REASON_AR
+                            ),
+                            secretCardCode = unsubmittedCardCode
+                        )
+                    }
+                    deps.diagnosticStore.recordEvent(
+                        event = buildEvent(
+                            timestamp = ts,
+                            type = SilentLoginShadowEventType.LAST_CARD_SAVE_SKIPPED_ALREADY_AUTHENTICATED_NO_SUBMIT,
+                            attempt = recorded,
+                            finalResult = "ALREADY_AUTHENTICATED",
+                            reason = "already_authenticated_without_submit"
+                        ),
+                        secretCardCode = unsubmittedCardCode
+                    )
+                    logger(
+                        "preview_already_authenticated id=${SilentLoginShadowDiagnosticStore.shortenId(recorded.attemptId)} " +
+                            "provider=${recorded.providerKey} saveLast=false"
+                    )
+                    recorded.attemptId
+                }
+
+                is StartAttemptResult.Rejected -> {
+                    deps.diagnosticStore.recordEvent(
+                        event = SilentLoginShadowEvent(
+                            timestamp = timeProvider(),
+                            eventType = SilentLoginShadowEventType.START_REJECTED_ACTIVE_ATTEMPT,
+                            shortAttemptId = SilentLoginShadowDiagnosticStore.shortenId(result.activeAttemptId),
+                            shortSessionId = SilentLoginShadowDiagnosticStore.shortenId(session.sessionId),
+                            ssid = session.ssid,
+                            providerKey = session.providerKey,
+                            loginMode = LoginMode.PREVIEW.name,
+                            state = deps.manager.currentAttempt.value?.state?.name ?: LoginAttemptState.IDLE.name,
+                            portalHost = safeHost.orEmpty(),
+                            maskedCardCode = if (unsubmittedCardCode.isNotBlank()) {
+                                CardCodeRedactor.mask(unsubmittedCardCode)
+                            } else {
+                                ""
+                            },
+                            reason = result.reason.name,
+                            alreadyAuthenticated = true,
+                            shouldSaveLastCard = false
+                        ),
+                        secretCardCode = unsubmittedCardCode
+                    )
+                    null
+                }
+            }
+        }.getOrElse { error ->
+            containError(deps, "onPreviewAlreadyAuthenticatedObserved", error, timeProvider, logger)
+            null
+        }
+    }
+
+    private fun buildAlreadyAuthenticatedEvidences(
+        hasStatusPage: Boolean,
+        hasLogoutControl: Boolean,
+        hasBalanceData: Boolean,
+        internetCheckPassed: Boolean?
+    ): Set<LoginVerificationEvidence> = buildSet {
+        if (hasStatusPage) add(LoginVerificationEvidence.ALREADY_AUTHENTICATED_STATUS_PAGE)
+        if (hasLogoutControl) add(LoginVerificationEvidence.ALREADY_AUTHENTICATED_LOGOUT_CONTROL)
+        if (hasBalanceData) add(LoginVerificationEvidence.ALREADY_AUTHENTICATED_BALANCE_FOUND)
+        if (internetCheckPassed == true) add(LoginVerificationEvidence.ALREADY_AUTHENTICATED_INTERNET_ACCESS)
+    }
+
     fun onFailureObserved(
         context: Context?,
         handle: ShadowAttemptHandle?,
@@ -1038,7 +1359,9 @@ internal object SilentLoginAttemptShadowBridge {
             failureReason = attempt.failureReason?.name,
             finalResult = finalResult,
             reason = reason,
-            isWeakEvidenceSuccess = isWeakEvidenceSuccess
+            isWeakEvidenceSuccess = isWeakEvidenceSuccess,
+            alreadyAuthenticated = attempt.alreadyAuthenticated,
+            shouldSaveLastCard = attempt.shouldSaveLastCard
         )
     }
 

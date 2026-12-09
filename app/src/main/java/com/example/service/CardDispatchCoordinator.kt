@@ -39,7 +39,8 @@ sealed interface SilentLoginState {
         val networkName: String = "",
         val balanceText: String = "",
         val timeLeftText: String = "",
-        val statusDetails: String = ""
+        val statusDetails: String = "",
+        val alreadyAuthenticated: Boolean = false
     ) : SilentLoginState
     data class Error(val code: String, val message: String) : SilentLoginState
 }

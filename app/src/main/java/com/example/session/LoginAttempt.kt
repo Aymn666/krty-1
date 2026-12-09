@@ -27,7 +27,9 @@ data class LoginAttempt(
     val submitClicked: Boolean = false,
     val movedAwayFromLogin: Boolean = false,
     val internetCheckPassed: Boolean? = null,
-    val evidences: Set<LoginVerificationEvidence> = emptySet()
+    val evidences: Set<LoginVerificationEvidence> = emptySet(),
+    val alreadyAuthenticated: Boolean = false,
+    val shouldSaveLastCard: Boolean = true
 ) {
     val maskedCardCode: String
         get() = cardCode.masked
@@ -60,7 +62,9 @@ data class LoginAttempt(
             "codeFilled=$codeFilled, " +
             "submitClicked=$submitClicked, " +
             "movedAwayFromLogin=$movedAwayFromLogin, " +
-            "internetCheckPassed=$internetCheckPassed" +
+            "internetCheckPassed=$internetCheckPassed, " +
+            "alreadyAuthenticated=$alreadyAuthenticated, " +
+            "shouldSaveLastCard=$shouldSaveLastCard" +
             ")"
     }
 }

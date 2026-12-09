@@ -62,7 +62,8 @@ class SilentLoginShadowDiagnosticStore(
         attempt: LoginAttempt,
         finalResultOverride: String? = null,
         isWeakEvidenceSuccess: Boolean = false,
-        evidencesOverride: List<String>? = null
+        evidencesOverride: List<String>? = null,
+        reasonOverride: String? = null
     ) {
         val currentEventsSnapshot: List<SilentLoginShadowEvent>
         val updatedSnapshot: SilentLoginShadowSnapshot
@@ -75,6 +76,8 @@ class SilentLoginShadowDiagnosticStore(
                 .map { sanitizeText(it, secretCardCode = null) }
                 .filter { it.isNotBlank() }
                 .distinct()
+            val safeReason = reasonOverride?.let { sanitizeText(it, secretCardCode = null) }
+                ?: resolveSnapshotReason(attempt)
 
             updatedSnapshot = SilentLoginShadowSnapshot(
                 monitoringMode = "Shadow Mode",
@@ -106,7 +109,10 @@ class SilentLoginShadowDiagnosticStore(
                 } else {
                     _snapshot.value.balanceSummary
                 },
-                lastUpdatedAtMs = timeProvider()
+                lastUpdatedAtMs = timeProvider(),
+                alreadyAuthenticated = attempt.alreadyAuthenticated,
+                shouldSaveLastCard = attempt.shouldSaveLastCard,
+                reason = safeReason
             )
             _snapshot.value = updatedSnapshot
             currentEventsSnapshot = _events.value
@@ -194,7 +200,9 @@ class SilentLoginShadowDiagnosticStore(
                 finalResult = snap.finalResult.takeIf { it.isNotBlank() },
                 reason = sanitizedReason,
                 isWeakEvidenceSuccess = snap.isWeakEvidenceSuccess,
-                balanceSummary = safeSummary
+                balanceSummary = safeSummary,
+                alreadyAuthenticated = snap.alreadyAuthenticated,
+                shouldSaveLastCard = snap.shouldSaveLastCard
             ),
             secretCardCode = cardCodeToRedact
         )
@@ -298,6 +306,10 @@ class SilentLoginShadowDiagnosticStore(
             append("Weak evidence success=").append(if (snap.isWeakEvidenceSuccess) "نعم" else "لا").append('\n')
             append("Failure reason=").append(snap.failureReason.ifBlank { "-" }).append('\n')
             append("Final result=").append(snap.finalResult.ifBlank { "-" }).append('\n')
+            append("Already authenticated=").append(if (snap.alreadyAuthenticated) "نعم" else "لا").append('\n')
+            append("Card submitted=").append(if (snap.submitClicked) "نعم" else "لا").append('\n')
+            append("Should save last card=").append(if (snap.shouldSaveLastCard) "نعم" else "لا").append('\n')
+            append("Reason=").append(snap.reason.ifBlank { "-" }).append('\n')
             append("Balance=").append(snap.balanceSummary.ifBlank { "-" }).append('\n')
             append("Card=").append(snap.maskedCardCode.ifBlank { "-" }).append("\n\n")
 
@@ -312,6 +324,7 @@ class SilentLoginShadowDiagnosticStore(
                         .append('\n')
                     append("  Attempt: ").append(ev.shortAttemptId)
                         .append(" | Session: ").append(ev.shortSessionId)
+                        .append(" | Mode: ").append(ev.loginMode.ifBlank { "-" })
                         .append(" | State: ").append(ev.state)
                         .append('\n')
                     if (ev.ssid.isNotBlank()) append("  SSID: ").append(ev.ssid).append('\n')
@@ -324,6 +337,8 @@ class SilentLoginShadowDiagnosticStore(
                         .append(" submit=").append(ev.submitClicked)
                         .append(" moved=").append(ev.movedAwayFromLogin)
                         .append(" netOk=").append(ev.internetCheckPassed?.toString() ?: "-")
+                        .append(" alreadyAuth=").append(ev.alreadyAuthenticated)
+                        .append(" saveLast=").append(ev.shouldSaveLastCard)
                         .append('\n')
                     if (ev.verificationEvidences.isNotEmpty()) {
                         append("  Evidence: ").append(ev.verificationEvidences.joinToString(", ")).append('\n')
@@ -353,10 +368,21 @@ class SilentLoginShadowDiagnosticStore(
         if (isWeakEvidenceSuccess) return "SUCCESS_WITH_WEAK_EVIDENCE"
         return when (attempt.state) {
             com.example.session.LoginAttemptState.SUCCESS -> "SUCCESS"
+            com.example.session.LoginAttemptState.ALREADY_AUTHENTICATED -> "ALREADY_AUTHENTICATED"
             com.example.session.LoginAttemptState.FAILURE -> "FAILURE"
             com.example.session.LoginAttemptState.CANCELLED -> "CANCELLED"
             com.example.session.LoginAttemptState.NEEDS_USER_ACTION -> "NEEDS_USER_ACTION"
             else -> if (attempt.isActive) "IN_PROGRESS" else "-"
+        }
+    }
+
+    private fun resolveSnapshotReason(attempt: LoginAttempt): String {
+        return if (attempt.alreadyAuthenticated ||
+            attempt.state == com.example.session.LoginAttemptState.ALREADY_AUTHENTICATED
+        ) {
+            com.example.session.LoginAttemptManager.ALREADY_AUTHENTICATED_REASON_AR
+        } else {
+            ""
         }
     }
 
@@ -437,6 +463,8 @@ class SilentLoginShadowDiagnosticStore(
                     if (!ev.reason.isNullOrBlank()) put("reason", ev.reason)
                     put("weak", ev.isWeakEvidenceSuccess)
                     if (ev.balanceSummary.isNotBlank()) put("bal", ev.balanceSummary)
+                    put("alreadyAuth", ev.alreadyAuthenticated)
+                    put("saveLast", ev.shouldSaveLastCard)
                 }
             )
         }
@@ -463,6 +491,9 @@ class SilentLoginShadowDiagnosticStore(
             put("weak", diagSnapshot.isWeakEvidenceSuccess)
             put("bal", diagSnapshot.balanceSummary)
             put("updatedAt", diagSnapshot.lastUpdatedAtMs)
+            put("alreadyAuth", diagSnapshot.alreadyAuthenticated)
+            put("saveLast", diagSnapshot.shouldSaveLastCard)
+            if (diagSnapshot.reason.isNotBlank()) put("snapReason", diagSnapshot.reason)
         }
         return JSONObject().apply {
             put("snapshot", snapObj)
@@ -505,7 +536,9 @@ class SilentLoginShadowDiagnosticStore(
             finalResult = obj.optString("res", "").takeIf { it.isNotBlank() },
             reason = obj.optString("reason", "").takeIf { it.isNotBlank() },
             isWeakEvidenceSuccess = obj.optBoolean("weak", false),
-            balanceSummary = obj.optString("bal", "")
+            balanceSummary = obj.optString("bal", ""),
+            alreadyAuthenticated = obj.optBoolean("alreadyAuth", false),
+            shouldSaveLastCard = obj.optBoolean("saveLast", true)
         )
     }
 
@@ -544,7 +577,10 @@ class SilentLoginShadowDiagnosticStore(
             maskedCardCode = ensureMaskedCardCode(obj.optString("card", "")),
             isWeakEvidenceSuccess = obj.optBoolean("weak", false),
             balanceSummary = sanitizeSingleBalanceLine(obj.optString("bal", ""), null),
-            lastUpdatedAtMs = obj.optLong("updatedAt", 0L)
+            lastUpdatedAtMs = obj.optLong("updatedAt", 0L),
+            alreadyAuthenticated = obj.optBoolean("alreadyAuth", false),
+            shouldSaveLastCard = obj.optBoolean("saveLast", true),
+            reason = sanitizeText(obj.optString("snapReason", ""), null)
         )
     }
 
@@ -595,7 +631,9 @@ class SilentLoginShadowDiagnosticStore(
             a.finalResult == b.finalResult &&
             a.reason == b.reason &&
             a.isWeakEvidenceSuccess == b.isWeakEvidenceSuccess &&
-            a.balanceSummary == b.balanceSummary
+            a.balanceSummary == b.balanceSummary &&
+            a.alreadyAuthenticated == b.alreadyAuthenticated &&
+            a.shouldSaveLastCard == b.shouldSaveLastCard
     }
 
     private class SharedPrefsPersistence(context: Context) : Persistence {

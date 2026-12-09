@@ -238,6 +238,29 @@ class LastCardDiagnosticStore(
         )
     }
 
+    fun recordSaveSkippedAlreadyAuthenticatedNoSubmit(
+        ssid: String,
+        providerKey: String,
+        identitySource: LastCardIdentitySource,
+        storedKey: String,
+        maskedCode: String,
+        networkSessionProviderKey: String = "",
+        portalHostEvidence: String = ""
+    ) {
+        recordSaveSkipped(
+            eventType = LastCardDiagnosticEventType.LAST_CARD_SAVE_SKIPPED_ALREADY_AUTHENTICATED_NO_SUBMIT,
+            ssid = ssid,
+            providerKey = providerKey,
+            identitySource = identitySource,
+            storedKey = storedKey,
+            maskedCode = maskedCode,
+            reason = REASON_ALREADY_AUTHENTICATED_WITHOUT_SUBMIT,
+            rejectedReason = LastCardSaveRejectedReason.ALREADY_AUTHENTICATED_WITHOUT_SUBMIT,
+            networkSessionProviderKey = networkSessionProviderKey,
+            portalHostEvidence = portalHostEvidence
+        )
+    }
+
     fun recordSaveRejected(
         ssid: String,
         providerKey: String,
@@ -808,6 +831,7 @@ class LastCardDiagnosticStore(
         private const val KEY_PAYLOAD_JSON = "last_card_diag_payload"
         const val DEFAULT_MAX_ENTRIES: Int = 100
         val DEFAULT_RETENTION_MS: Long = TimeUnit.HOURS.toMillis(24)
+        const val REASON_ALREADY_AUTHENTICATED_WITHOUT_SUBMIT: String = "already_authenticated_without_submit"
 
         private val ALREADY_MASKED_CODE_REGEX = Regex("^[^•\\s]{1,4}••[^•\\s]{1,2}$")
         private val LONG_DIGIT_CODE_REGEX = Regex("(?<!\\d)\\d{6,}(?!\\d)")

@@ -55,7 +55,9 @@ class LoginDiagnosticStore(
             internetCheckPassed = attempt.internetCheckPassed,
             failureReason = attempt.failureReason,
             userMessage = redactedMessage,
-            maskedCardCode = safeMasked
+            maskedCardCode = safeMasked,
+            alreadyAuthenticated = attempt.alreadyAuthenticated,
+            shouldSaveLastCard = attempt.shouldSaveLastCard
         )
         return recordEvent(event)
     }

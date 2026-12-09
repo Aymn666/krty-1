@@ -226,11 +226,175 @@ class LoginAttemptManager(
             timeLeftText = result.timeLeftText ?: current.timeLeftText,
             movedAwayFromLogin = resolvedMovedAway,
             internetCheckPassed = resolvedInternetOk,
-            evidences = evidences
+            evidences = evidences,
+            alreadyAuthenticated = false,
+            shouldSaveLastCard = true
         )
         _currentAttempt.value = completed
         recordTerminalAttemptLocked(completed)
         return true
+    }
+
+    fun completeAlreadyAuthenticated(
+        attemptId: String,
+        evidences: Set<LoginVerificationEvidence>,
+        balanceText: String? = null,
+        timeLeftText: String? = null,
+        statusDetails: String? = null,
+        portalHost: String? = null,
+        internetCheckPassed: Boolean? = null
+    ): Boolean = synchronized(lock) {
+        if (evidences.isEmpty()) return false
+        val current = _currentAttempt.value ?: return false
+        if (current.attemptId != attemptId) return false
+        if (!current.state.canTransitionTo(LoginAttemptState.ALREADY_AUTHENTICATED)) return false
+
+        val now = timeProvider()
+        val resolvedHost = portalHost?.trim()?.takeIf { it.isNotBlank() } ?: current.portalHost
+        val resolvedInternetOk = internetCheckPassed ?: if (
+            LoginVerificationEvidence.ALREADY_AUTHENTICATED_INTERNET_ACCESS in evidences ||
+            LoginVerificationEvidence.REAL_INTERNET_CONFIRMED in evidences
+        ) {
+            true
+        } else {
+            current.internetCheckPassed
+        }
+
+        val result = LoginResult.AlreadyAuthenticated(
+            maskedCardCode = current.maskedCardCode,
+            ssid = current.ssid,
+            providerKey = current.providerKey,
+            portalHost = resolvedHost,
+            balanceText = balanceText?.trim()?.takeIf { it.isNotBlank() }
+                ?.let { current.cardCode.redactIn(it, cardMasker) },
+            timeLeftText = timeLeftText?.trim()?.takeIf { it.isNotBlank() }
+                ?.let { current.cardCode.redactIn(it, cardMasker) },
+            statusDetails = statusDetails?.trim()?.takeIf { it.isNotBlank() }
+                ?.let { current.cardCode.redactIn(it, cardMasker) },
+            evidences = evidences,
+            cardSubmitted = false,
+            shouldSaveLastCard = false
+        )
+
+        val completed = current.copy(
+            portalHost = resolvedHost,
+            submittedAt = null,
+            finishedAt = now,
+            state = LoginAttemptState.ALREADY_AUTHENTICATED,
+            result = result,
+            failureReason = null,
+            balanceText = result.balanceText ?: current.balanceText,
+            timeLeftText = result.timeLeftText ?: current.timeLeftText,
+            submitClicked = false,
+            movedAwayFromLogin = true,
+            internetCheckPassed = resolvedInternetOk,
+            evidences = evidences,
+            alreadyAuthenticated = true,
+            shouldSaveLastCard = false
+        )
+        _currentAttempt.value = completed
+        recordTerminalAttemptLocked(completed, userMessage = ALREADY_AUTHENTICATED_REASON_AR)
+        return true
+    }
+
+    fun recordAlreadyAuthenticatedSession(
+        session: NetworkSession,
+        mode: LoginMode,
+        evidences: Set<LoginVerificationEvidence>,
+        cardCode: String? = null,
+        portalHost: String? = session.gatewayHost,
+        balanceText: String? = null,
+        timeLeftText: String? = null,
+        statusDetails: String? = null,
+        internetCheckPassed: Boolean? = null,
+        policy: ActiveAttemptPolicy = ActiveAttemptPolicy.REJECT_NEW
+    ): StartAttemptResult {
+        if (evidences.isEmpty()) {
+            return StartAttemptResult.Rejected(
+                activeAttemptId = _currentAttempt.value?.attemptId.orEmpty(),
+                reason = StartAttemptRejectionReason.ACTIVE_ATTEMPT_EXISTS
+            )
+        }
+        val cleanCode = cardCode?.trim().orEmpty()
+        val safeCardCode = if (cleanCode.isNotEmpty()) {
+            SensitiveCardCode.from(cleanCode)
+        } else {
+            SensitiveCardCode.empty()
+        }
+
+        synchronized(lock) {
+            val now = timeProvider()
+            val active = _currentAttempt.value
+            if (active != null && active.isActive) {
+                when (policy) {
+                    ActiveAttemptPolicy.REJECT_NEW -> {
+                        return StartAttemptResult.Rejected(
+                            activeAttemptId = active.attemptId,
+                            reason = StartAttemptRejectionReason.ACTIVE_ATTEMPT_EXISTS
+                        )
+                    }
+                    ActiveAttemptPolicy.CANCEL_CURRENT_AND_START_NEW -> {
+                        finalizeCancelledLocked(active, now)
+                    }
+                }
+            }
+
+            val resolvedProviderKey = session.providerKey.ifBlank {
+                providerKeyResolver(session.ssid)
+            }
+            val resolvedHost = portalHost?.trim()?.takeIf { it.isNotBlank() }
+            val resolvedInternetOk = internetCheckPassed ?: if (
+                LoginVerificationEvidence.ALREADY_AUTHENTICATED_INTERNET_ACCESS in evidences ||
+                LoginVerificationEvidence.REAL_INTERNET_CONFIRMED in evidences
+            ) {
+                true
+            } else {
+                null
+            }
+            val result = LoginResult.AlreadyAuthenticated(
+                maskedCardCode = safeCardCode.masked,
+                ssid = session.ssid,
+                providerKey = resolvedProviderKey,
+                portalHost = resolvedHost,
+                balanceText = balanceText?.trim()?.takeIf { it.isNotBlank() }
+                    ?.let { safeCardCode.redactIn(it, cardMasker) },
+                timeLeftText = timeLeftText?.trim()?.takeIf { it.isNotBlank() }
+                    ?.let { safeCardCode.redactIn(it, cardMasker) },
+                statusDetails = statusDetails?.trim()?.takeIf { it.isNotBlank() }
+                    ?.let { safeCardCode.redactIn(it, cardMasker) },
+                evidences = evidences,
+                cardSubmitted = false,
+                shouldSaveLastCard = false
+            )
+            val completed = LoginAttempt(
+                attemptId = attemptIdGenerator(),
+                sessionId = session.sessionId,
+                cardCode = safeCardCode,
+                ssid = session.ssid,
+                providerKey = resolvedProviderKey,
+                portalHost = resolvedHost,
+                mode = mode,
+                startedAt = now,
+                submittedAt = null,
+                finishedAt = now,
+                state = LoginAttemptState.ALREADY_AUTHENTICATED,
+                result = result,
+                failureReason = null,
+                balanceText = result.balanceText,
+                timeLeftText = result.timeLeftText,
+                formDetected = false,
+                codeFilled = false,
+                submitClicked = false,
+                movedAwayFromLogin = true,
+                internetCheckPassed = resolvedInternetOk,
+                evidences = evidences,
+                alreadyAuthenticated = true,
+                shouldSaveLastCard = false
+            )
+            _currentAttempt.value = completed
+            recordTerminalAttemptLocked(completed, userMessage = ALREADY_AUTHENTICATED_REASON_AR)
+            return StartAttemptResult.Started(completed)
+        }
     }
 
     fun completeFailure(
@@ -328,5 +492,6 @@ class LoginAttemptManager(
 
     companion object {
         const val DEFAULT_MAX_HISTORY_SIZE: Int = 25
+        const val ALREADY_AUTHENTICATED_REASON_AR: String = "الجلسة مسجلة مسبقاً ولم يتم إرسال الكرت"
     }
 }
