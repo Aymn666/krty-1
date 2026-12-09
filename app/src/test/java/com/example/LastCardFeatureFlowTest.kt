@@ -304,7 +304,8 @@ class LastCardFeatureFlowTest {
             isAutoSubmitted = false
         )
 
-        // Session 1: FADHA -> Room fallback migrates once and emits LAST_CARD_ROOM_FALLBACK_FOUND
+        // Session 1: FADHA -> default load skips automatic Room migration to prevent cross-provider pollution,
+        // while explicit allowRoomAutoMigration=true migrates matching provider once and emits LAST_CARD_ROOM_FALLBACK_FOUND
         NetworkSessionShadowBridge.dispatchNetworkAvailable(
             repository = app.networkSessionRepository,
             isWifiTransport = true,
@@ -314,7 +315,13 @@ class LastCardFeatureFlowTest {
             isCaptive = true,
             isValidated = false
         )
-        val firstLoad = LastCardByProviderStore.loadLastCardForQuickMenu(app)
+        val defaultLoad = LastCardByProviderStore.loadLastCardForQuickMenu(app)
+        assertNull(defaultLoad.card)
+
+        val firstLoad = LastCardByProviderStore.loadLastCardForQuickMenu(
+            context = app,
+            allowRoomAutoMigration = true
+        )
         assertEquals("5011367226", firstLoad.card?.code)
         assertEquals(LastCardReadSource.ROOM_MIGRATION, firstLoad.readSource)
 
@@ -333,7 +340,10 @@ class LastCardFeatureFlowTest {
             isCaptive = true,
             isValidated = false
         )
-        val secondLoad = LastCardByProviderStore.loadLastCardForQuickMenu(app)
+        val secondLoad = LastCardByProviderStore.loadLastCardForQuickMenu(
+            context = app,
+            allowRoomAutoMigration = true
+        )
         assertNull(secondLoad.card)
         assertEquals("SPIDER", secondLoad.identity.providerKey)
 

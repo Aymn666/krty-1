@@ -52,9 +52,13 @@ import com.example.KartiApplication
 import com.example.MainActivity
 import com.example.R
 import com.example.data.local.LastCardByProviderStore
+import com.example.data.local.PortalSaveVerificationInput
 import com.example.data.local.SaveLastCardOutcome
 import com.example.session.NetworkIdentityNormalizer
+import com.example.session.diagnostics.LastCardDiagnosticStore
 import com.example.session.diagnostics.LastCardIdentitySource
+import com.example.session.diagnostics.LastCardSaveRejectedReason
+import com.example.session.diagnostics.LastCardSuccessEvidence
 import com.example.ui.components.SilentLoginStatusPill
 import com.example.ui.theme.KartiTheme
 import com.example.utils.PermissionHelper
@@ -102,7 +106,8 @@ class SilentPortalLoginService :
         val fixedSsid: String,
         val fixedProviderKey: String,
         val fixedSessionId: String,
-        val identitySource: LastCardIdentitySource
+        val identitySource: LastCardIdentitySource,
+        val portalHostEvidence: String = ""
     )
 
     private var activeCode: String = ""
@@ -522,13 +527,32 @@ class SilentPortalLoginService :
                     // Check if the portal already opened a status page directly (e.g. MAC auto-login)
                     lifecycleScope.launch {
                         val snap = evaluateInspectorOnce(wv)
-                        val alreadyStatus = snap != null &&
-                            !snap.optBoolean("hasLoginInput", true) &&
-                            (
-                                snap.optBoolean("hasLogoutButton", false) ||
-                                    WifiPortalHelper.isBalanceOrStatusUrl(snap.optString("url", currentUrl))
+                        val bodySnippet = evaluateVisibleBodySnippet(wv)
+                        val macDecision = if (snap != null) {
+                            LastCardByProviderStore.evaluatePortalLoginSuccessForSave(
+                                PortalSaveVerificationInput(
+                                    wasActuallySubmitted = true,
+                                    pageUrl = snap.optString("url", currentUrl),
+                                    hasLoginInput = snap.optBoolean("hasLoginInput", true),
+                                    bodyText = bodySnippet,
+                                    hasErrorKeywords = snap.optBoolean("hasErrorKeywords", false),
+                                    errorMessage = snap.optString("errorMessage", "").trim(),
+                                    alertMessage = snap.optString("alertMessage", "").trim(),
+                                    hasLogoutControl = snap.optBoolean("hasLogoutButton", false),
+                                    hasBalanceKeywords = snap.optBoolean("hasBalanceKeywords", false),
+                                    balanceText = WifiPortalHelper.formatExtractedBalance(
+                                        snap.optString("remainingBalanceRaw", "").trim()
+                                    ),
+                                    timeLeftText = WifiPortalHelper.formatExtractedTimeLeft(
+                                        snap.optString("remainingTimeRaw", "").trim()
+                                    ),
+                                    isKnownSuccessUrl = WifiPortalHelper.isBalanceOrStatusUrl(
+                                        snap.optString("url", currentUrl)
+                                    )
                                 )
-                        if (alreadyStatus && !isTerminalState) {
+                            )
+                        } else null
+                        if (macDecision?.shouldSave == true && !isTerminalState) {
                             verifyPostReloadState(wv, null)
                         } else if (!isTerminalState) {
                             CardDispatchCoordinator.copyToClipboard(
@@ -617,6 +641,21 @@ class SilentPortalLoginService :
         return withTimeoutOrNull(3_000L) { signal.await() }
     }
 
+    private suspend fun evaluateVisibleBodySnippet(wv: WebView): String {
+        val signal = CompletableDeferred<String>()
+        wv.evaluateJavascript(
+            "(function(){try{return (document.body&&document.body.innerText)?document.body.innerText.slice(0,1600):'';}catch(e){return '';}})()"
+        ) { raw ->
+            val cleaned = raw?.trim()?.let {
+                if (it.startsWith("\"") && it.endsWith("\"")) {
+                    runCatching { JSONObject("{\"v\":$it}").getString("v") }.getOrDefault("")
+                } else it
+            }.orEmpty()
+            signal.complete(cleaned)
+        }
+        return withTimeoutOrNull(1_500L) { signal.await() }.orEmpty()
+    }
+
     private suspend fun verifyPostReloadState(wv: WebView, preReloadJson: JSONObject?) {
         if (isTerminalState) return
 
@@ -637,9 +676,11 @@ class SilentPortalLoginService :
             }
         }
 
+        val bodySnippet = evaluateVisibleBodySnippet(wv)
         val hasLoginInput = json?.optBoolean("hasLoginInput", true) ?: true
         val hasLogoutButton = json?.optBoolean("hasLogoutButton", false) ?: false
         val hasBalanceKeywords = json?.optBoolean("hasBalanceKeywords", false) ?: false
+        val hasErrorKeywords = json?.optBoolean("hasErrorKeywords", false) ?: false
         val errorMessage = json?.optString("errorMessage", "")?.trim().orEmpty()
         val alertMessage = json?.optString("alertMessage", "")?.trim().orEmpty()
         val statusDetails = json?.optString("statusDetails", "")?.trim().orEmpty()
@@ -648,48 +689,93 @@ class SilentPortalLoginService :
         val balanceText = WifiPortalHelper.formatExtractedBalance(remainingBalanceRaw)
         val timeLeftText = WifiPortalHelper.formatExtractedTimeLeft(remainingTimeRaw)
 
-        val urlLooksLikeStatus = WifiPortalHelper.isBalanceOrStatusUrl(pageUrl)
-        val movedAwayFromLoginUrl = !initialLoginUrl.isNullOrBlank() &&
-            pageUrl.isNotBlank() &&
-            !pageUrl.equals(initialLoginUrl, ignoreCase = true) &&
-            !pageUrl.contains("/login", ignoreCase = true)
-        val hasStatusSignals = hasLogoutButton ||
-            urlLooksLikeStatus ||
-            hasBalanceKeywords ||
-            balanceText.isNotBlank() ||
-            timeLeftText.isNotBlank() ||
-            movedAwayFromLoginUrl
-
-        // 1. Real Status / Logged-In Page check FIRST (never fail a valid status page)
-        if ((!hasLoginInput && hasStatusSignals) || (hasLogoutButton && urlLooksLikeStatus)) {
-            handleSuccess(
-                balanceText = balanceText,
-                timeLeftText = timeLeftText,
-                statusDetails = statusDetails
-            )
-            return
-        }
-
-        // 2. If login input is gone, confirm via real end-to-end internet probe
-        if (!hasLoginInput) {
-            val realInternetConfirmed = WifiPortalHelper.checkRealInternetAccess(this)
-            if (isTerminalState) return
-            if (realInternetConfirmed) {
-                handleSuccess(
-                    balanceText = balanceText,
-                    timeLeftText = timeLeftText,
-                    statusDetails = statusDetails
-                )
-                return
-            }
-        }
-
-        // 3. Otherwise login did not succeed -> report exact verbatim error from the page
         val preReloadError = if (preReloadJson != null && !preReloadJson.optBoolean("hasLogoutButton", false)) {
             preReloadJson.optString("errorMessage", "").trim()
                 .ifBlank { preReloadJson.optString("alertMessage", "").trim() }
         } else {
             ""
+        }
+
+        val initialDecision = LastCardByProviderStore.evaluatePortalLoginSuccessForSave(
+            PortalSaveVerificationInput(
+                wasActuallySubmitted = hasSubmittedCode,
+                pageUrl = pageUrl,
+                hasLoginInput = hasLoginInput,
+                bodyText = bodySnippet,
+                hasErrorKeywords = hasErrorKeywords || preReloadError.isNotBlank(),
+                errorMessage = errorMessage.ifBlank { preReloadError },
+                alertMessage = alertMessage.ifBlank { capturedJsAlert },
+                hasLogoutControl = hasLogoutButton,
+                hasBalanceKeywords = hasBalanceKeywords,
+                balanceText = balanceText,
+                timeLeftText = timeLeftText,
+                isKnownSuccessUrl = WifiPortalHelper.isBalanceOrStatusUrl(pageUrl),
+                hasVerifiedInternetAccess = false
+            )
+        )
+
+        if (initialDecision.shouldSave) {
+            handleSuccess(
+                balanceText = balanceText,
+                timeLeftText = timeLeftText,
+                statusDetails = statusDetails,
+                portalUrl = pageUrl,
+                successEvidence = initialDecision.evidence
+            )
+            return
+        }
+
+        // 2. If login input is gone and no portal error detected, confirm via real end-to-end internet probe
+        var finalRejectedReason = initialDecision.rejectedReason
+        if (!hasLoginInput &&
+            initialDecision.rejectedReason != LastCardSaveRejectedReason.PORTAL_ERROR_DETECTED &&
+            initialDecision.rejectedReason != LastCardSaveRejectedReason.LOGIN_INPUT_STILL_VISIBLE
+        ) {
+            val realInternetConfirmed = WifiPortalHelper.checkRealInternetAccess(this)
+            if (isTerminalState) return
+            val probeDecision = LastCardByProviderStore.evaluatePortalLoginSuccessForSave(
+                PortalSaveVerificationInput(
+                    wasActuallySubmitted = hasSubmittedCode,
+                    pageUrl = pageUrl,
+                    hasLoginInput = hasLoginInput,
+                    bodyText = bodySnippet,
+                    hasErrorKeywords = hasErrorKeywords || preReloadError.isNotBlank(),
+                    errorMessage = errorMessage.ifBlank { preReloadError },
+                    alertMessage = alertMessage.ifBlank { capturedJsAlert },
+                    hasLogoutControl = hasLogoutButton,
+                    hasBalanceKeywords = hasBalanceKeywords,
+                    balanceText = balanceText,
+                    timeLeftText = timeLeftText,
+                    isKnownSuccessUrl = WifiPortalHelper.isBalanceOrStatusUrl(pageUrl),
+                    hasVerifiedInternetAccess = realInternetConfirmed
+                )
+            )
+            if (probeDecision.shouldSave) {
+                handleSuccess(
+                    balanceText = balanceText,
+                    timeLeftText = timeLeftText,
+                    statusDetails = statusDetails,
+                    portalUrl = pageUrl,
+                    successEvidence = probeDecision.evidence
+                )
+                return
+            }
+            finalRejectedReason = probeDecision.rejectedReason
+        }
+
+        // 3. Otherwise login did not succeed -> record rejected reason in diagnostics and report exact error
+        val attempt = currentAttemptSnapshot
+        if (attempt != null) {
+            LastCardDiagnosticStore.getInstance(applicationContext).recordSaveRejected(
+                ssid = attempt.fixedSsid,
+                providerKey = attempt.fixedProviderKey,
+                identitySource = attempt.identitySource,
+                storedKey = attempt.fixedProviderKey.takeIf { it.isNotBlank() }?.let { LastCardByProviderStore.codeKey(it) }.orEmpty(),
+                maskedCode = LastCardByProviderStore.maskCardCode(attempt.fixedCardCode),
+                rejectedReason = finalRejectedReason,
+                portalHostEvidence = NetworkIdentityNormalizer.extractPortalHostForEvidence(pageUrl.ifBlank { attempt.portalHostEvidence }),
+                reason = finalRejectedReason.name
+            )
         }
 
         val literalError = errorMessage
@@ -707,7 +793,9 @@ class SilentPortalLoginService :
     private fun handleSuccess(
         balanceText: String,
         timeLeftText: String,
-        statusDetails: String
+        statusDetails: String,
+        portalUrl: String = currentUrl,
+        successEvidence: LastCardSuccessEvidence = LastCardSuccessEvidence.UNKNOWN
     ) {
         if (isTerminalState) return
         isTerminalState = true
@@ -730,7 +818,9 @@ class SilentPortalLoginService :
         )
         val saveOutcome = commitLastCardForConfirmedAttempt(
             context = applicationContext,
-            attempt = attempt
+            attempt = attempt,
+            portalUrl = portalUrl,
+            successEvidence = successEvidence
         )
         val fixedCode = attempt.fixedCardCode
         val fixedSsid = saveOutcome.ssid.ifBlank { attempt.fixedSsid }
@@ -959,20 +1049,24 @@ class SilentPortalLoginService :
                 fixedSsid = identity.ssid,
                 fixedProviderKey = identity.providerKey,
                 fixedSessionId = identity.sessionId,
-                identitySource = identity.source
+                identitySource = identity.source,
+                portalHostEvidence = identity.portalHostEvidence
             )
         }
 
         internal fun commitLastCardForConfirmedAttempt(
             context: android.content.Context,
-            attempt: AttemptSnapshot
+            attempt: AttemptSnapshot,
+            portalUrl: String = "",
+            successEvidence: LastCardSuccessEvidence = LastCardSuccessEvidence.UNKNOWN
         ): SaveLastCardOutcome {
             val appContext = context.applicationContext
             val liveIdentity = LastCardByProviderStore.resolveLastCardIdentity(
                 context = appContext,
                 attempt.fixedSsid,
                 allowDetectedCoordinatorFallback = true,
-                allowAttemptCandidatesWhenDisconnected = true
+                allowAttemptCandidatesWhenDisconnected = true,
+                portalUrlHint = portalUrl
             )
             val finalSsid = liveIdentity.ssid.ifBlank { attempt.fixedSsid }
             val finalProvider = liveIdentity.providerKey.ifBlank {
@@ -985,12 +1079,18 @@ class SilentPortalLoginService :
             } else {
                 attempt.identitySource
             }
+            val hostEvidence = liveIdentity.portalHostEvidence.ifBlank { attempt.portalHostEvidence }
             return LastCardByProviderStore.saveSuccessfulCardForAttempt(
                 context = appContext,
                 fixedSsid = finalSsid,
                 fixedProviderKey = finalProvider,
                 cardCode = attempt.fixedCardCode,
-                identitySource = source
+                identitySource = source,
+                sessionId = attempt.fixedSessionId.ifBlank { liveIdentity.sessionId },
+                attemptId = "silent_${attempt.attemptId}",
+                portalHostEvidence = hostEvidence,
+                portalUrlEvidence = portalUrl,
+                successEvidence = successEvidence
             )
         }
     }

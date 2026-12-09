@@ -61,17 +61,26 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.widget.Toast
+import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.Settings
 import com.example.ui.theme.AmberWarning
 import com.example.ui.theme.CoralError
 import com.example.ui.theme.CyanSecondary
 import com.example.ui.theme.DeepNavySurface
 import com.example.ui.theme.ElevatedNavyCard
 import com.example.ui.theme.EmeraldPrimary
+import com.example.ui.theme.GlassBorder
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.theme.MidnightBg
 import com.example.utils.AccessPointCandidate
 import com.example.utils.QrBeamCodec
 import com.example.utils.SignalOptimizerUiState
+import com.example.utils.SwitchDiagnosticReport
+import com.example.utils.SwitchResult
 import com.example.utils.WifiSignalOptimizer
 
 /**
@@ -165,11 +174,19 @@ private fun SignalOptimizerCardContent(
     onOpenWifiSettings: () -> Unit,
     onDismiss: () -> Unit
 ) {
+    val context = LocalContext.current
     val borderColor = when (state) {
         is SignalOptimizerUiState.FoundBetterAp -> EmeraldPrimary.copy(alpha = 0.65f)
         is SignalOptimizerUiState.SwitchedSuccess -> EmeraldPrimary.copy(alpha = 0.75f)
         is SignalOptimizerUiState.AlreadyOptimal -> EmeraldPrimary.copy(alpha = 0.50f)
         is SignalOptimizerUiState.Error -> CoralError.copy(alpha = 0.55f)
+        is SignalOptimizerUiState.SwitchOutcomeState -> {
+            if (state.result == SwitchResult.FAILED || state.result == SwitchResult.UNSUPPORTED_ON_THIS_ANDROID_VERSION) {
+                CoralError.copy(alpha = 0.55f)
+            } else {
+                AmberWarning.copy(alpha = 0.60f)
+            }
+        }
         is SignalOptimizerUiState.SystemApprovalRequired,
         is SignalOptimizerUiState.PermissionRequired,
         is SignalOptimizerUiState.LocationOff -> AmberWarning.copy(alpha = 0.55f)
@@ -310,6 +327,11 @@ private fun SignalOptimizerCardContent(
                                 style = MaterialTheme.typography.labelSmall,
                                 color = Color.White.copy(alpha = 0.88f)
                             )
+                            Text(
+                                text = "قد يقرر نظام Android البقاء على النقطة الحالية، ولن يُؤكد التحويل إلا بعد تغيّر نقطة البث فعلياً.",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = CyanSecondary.copy(alpha = 0.90f)
+                            )
                         }
                     }
 
@@ -368,7 +390,7 @@ private fun SignalOptimizerCardContent(
                         )
                         Spacer(modifier = Modifier.width(6.dp))
                         Text(
-                            text = "الانتقال للأقوى الآن ⚡",
+                            text = "طلب الانتقال إلى أقوى نقطة ⚡",
                             fontWeight = FontWeight.Bold,
                             fontSize = 15.sp
                         )
@@ -383,7 +405,7 @@ private fun SignalOptimizerCardContent(
                         shape = RoundedCornerShape(14.dp)
                     ) {
                         Text(
-                            text = "إجبار الهاتف على اختيار أقوى إشارة ⚡",
+                            text = "محاولة الانتقال للأقوى ⚡",
                             fontWeight = FontWeight.Bold,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
@@ -407,13 +429,18 @@ private fun SignalOptimizerCardContent(
                             Text("فحص جديد")
                         }
                         OutlinedButton(
-                            onClick = onDismiss,
+                            onClick = {
+                                if (!WifiSignalOptimizer.openSystemWifiChooser(context, state.currentAp, state.bestAp)) {
+                                    onOpenWifiSettings()
+                                }
+                            },
                             modifier = Modifier
                                 .weight(1f)
-                                .height(48.dp),
+                                .height(48.dp)
+                                .testTag("optimizer_open_wifi_settings_button"),
                             shape = RoundedCornerShape(14.dp)
                         ) {
-                            Text("إبقاء الحالية")
+                            Text("إعدادات Wi‑Fi", maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                     }
                 }
@@ -422,7 +449,7 @@ private fun SignalOptimizerCardContent(
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(vertical = 20.dp),
+                            .padding(vertical = 10.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
@@ -432,23 +459,121 @@ private fun SignalOptimizerCardContent(
                             modifier = Modifier.size(44.dp)
                         )
                         Text(
-                            text = "جاري التحويل لأقوى نقطة بث...",
+                            text = "جاري التحقق من الانتقال الفعلي...",
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.Bold,
                             color = Color.White
                         )
                         Text(
-                            text = "${state.targetAp.ssid} (${state.targetAp.signalPercent}%)",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = CyanSecondary
-                        )
-                        Text(
-                            text = "يرجى الموافقة إذا ظهر حوار النظام للاتصال بالنقطة الأقوى",
+                            text = state.statusNote,
                             style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            color = CyanSecondary,
                             textAlign = TextAlign.Center
                         )
+                        ApSignalComparisonCard(
+                            sectionLabel = "البرج الحالي المتصل (قبل التحقق)",
+                            ap = state.currentAp,
+                            accentColor = AmberWarning,
+                            statusBadge = "متصل حالياً",
+                            isStrongerRecommended = false,
+                            modifier = Modifier.testTag("optimizer_current_ap_card")
+                        )
+                        ApSignalComparisonCard(
+                            sectionLabel = "النقطة المستهدفة للطلب",
+                            ap = state.targetAp,
+                            accentColor = CyanSecondary,
+                            statusBadge = "قيد الطلب",
+                            isStrongerRecommended = true,
+                            modifier = Modifier.testTag("optimizer_target_ap_card")
+                        )
                     }
+                }
+
+                is SignalOptimizerUiState.SwitchOutcomeState -> {
+                    val accent = if (
+                        state.result == SwitchResult.FAILED ||
+                        state.result == SwitchResult.UNSUPPORTED_ON_THIS_ANDROID_VERSION
+                    ) {
+                        CoralError
+                    } else {
+                        AmberWarning
+                    }
+                    NoticePanel(
+                        icon = Icons.Default.WarningAmber,
+                        accentColor = accent,
+                        message = state.message
+                    )
+
+                    ApSignalComparisonCard(
+                        sectionLabel = "البرج الحالي المتصل فعلياً",
+                        ap = state.currentAp,
+                        accentColor = AmberWarning,
+                        statusBadge = "لا يزال متصلاً",
+                        isStrongerRecommended = false,
+                        modifier = Modifier.testTag("optimizer_current_ap_card")
+                    )
+
+                    ApSignalComparisonCard(
+                        sectionLabel = "النقطة المستهدفة (لم يُؤكد الانتقال)",
+                        ap = state.targetAp,
+                        accentColor = CyanSecondary,
+                        statusBadge = state.result.name,
+                        isStrongerRecommended = false,
+                        modifier = Modifier.testTag("optimizer_target_ap_card")
+                    )
+
+                    Button(
+                        onClick = {
+                            if (!WifiSignalOptimizer.openSystemWifiChooser(context, state.currentAp, state.targetAp)) {
+                                onOpenWifiSettings()
+                            }
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .testTag("optimizer_open_wifi_settings_button"),
+                        shape = RoundedCornerShape(14.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = CyanSecondary,
+                            contentColor = MidnightBg
+                        )
+                    ) {
+                        Icon(Icons.Default.Settings, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("اختيار الشبكة من النظام (إعدادات Wi‑Fi)", fontWeight = FontWeight.Bold)
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        FilledTonalButton(
+                            onClick = onRescan,
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("optimizer_rescan_button"),
+                            shape = RoundedCornerShape(14.dp)
+                        ) {
+                            Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("فحص النتيجة")
+                        }
+                        OutlinedButton(
+                            onClick = onDismiss,
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp),
+                            shape = RoundedCornerShape(14.dp)
+                        ) {
+                            Text("إغلاق")
+                        }
+                    }
+
+                    SwitchDiagnosticCard(
+                        diagnostic = state.diagnostic,
+                        context = context
+                    )
                 }
 
                 is SignalOptimizerUiState.SystemApprovalRequired -> {
@@ -475,7 +600,7 @@ private fun SignalOptimizerCardContent(
                         shape = RoundedCornerShape(14.dp)
                     ) {
                         Text(
-                            text = "إجبار الهاتف على اختيار أقوى إشارة ⚡",
+                            text = "محاولة الانتقال للأقوى ⚡",
                             fontWeight = FontWeight.Bold,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
@@ -501,15 +626,23 @@ private fun SignalOptimizerCardContent(
                             Text("فحص النتيجة", fontWeight = FontWeight.Bold)
                         }
                         OutlinedButton(
-                            onClick = onOpenWifiSettings,
+                            onClick = {
+                                if (!WifiSignalOptimizer.openSystemWifiChooser(context, null, state.targetAp)) {
+                                    onOpenWifiSettings()
+                                }
+                            },
                             modifier = Modifier
                                 .weight(1f)
                                 .height(48.dp)
                                 .testTag("optimizer_open_wifi_settings_button"),
                             shape = RoundedCornerShape(14.dp)
                         ) {
-                            Text("إعدادات الواي فاي")
+                            Text("فتح إعدادات Wi‑Fi", maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
+                    }
+
+                    state.diagnostic?.let { diag ->
+                        SwitchDiagnosticCard(diagnostic = diag, context = context)
                     }
                 }
 
@@ -543,7 +676,7 @@ private fun SignalOptimizerCardContent(
                     }
 
                     ApSignalComparisonCard(
-                        sectionLabel = "نقطة البث المتصلة الآن",
+                        sectionLabel = "نقطة البث المتصلة الآن (مؤكدة)",
                         ap = state.targetAp,
                         accentColor = EmeraldPrimary,
                         statusBadge = "متصل الآن",
@@ -580,6 +713,10 @@ private fun SignalOptimizerCardContent(
                         ) {
                             Text("تم", fontWeight = FontWeight.Bold)
                         }
+                    }
+
+                    state.diagnostic?.let { diag ->
+                        SwitchDiagnosticCard(diagnostic = diag, context = context)
                     }
                 }
 
@@ -682,7 +819,7 @@ private fun SignalOptimizerCardContent(
                         shape = RoundedCornerShape(14.dp)
                     ) {
                         Text(
-                            text = "إجبار الهاتف على اختيار أقوى إشارة ⚡",
+                            text = "محاولة الانتقال للأقوى ⚡",
                             fontWeight = FontWeight.Bold,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
@@ -811,6 +948,9 @@ private fun SignalOptimizerCardContent(
                         ) {
                             Text("إغلاق")
                         }
+                    }
+                    state.diagnostic?.let { diag ->
+                        SwitchDiagnosticCard(diagnostic = diag, context = context)
                     }
                 }
 
@@ -941,7 +1081,7 @@ private fun ApSignalComparisonCard(
                             overflow = TextOverflow.Ellipsis
                         )
                         Text(
-                            text = "${ap.bssid} • ${ap.rssiDbm} dBm",
+                            text = "${ap.maskedBssid.ifBlank { ap.shortBssidSuffix }} • ${ap.rssiDbm} dBm",
                             style = MaterialTheme.typography.labelSmall,
                             fontFamily = JetBrainsMonoFontFamily,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -1036,5 +1176,89 @@ private fun NoticePanel(
                 color = Color.White
             )
         }
+    }
+}
+
+@Composable
+private fun SwitchDiagnosticCard(
+    diagnostic: SwitchDiagnosticReport,
+    context: Context
+) {
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = ElevatedNavyCard,
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(1.dp, GlassBorder, RoundedCornerShape(16.dp))
+            .testTag("optimizer_switch_diagnostic_card")
+    ) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(5.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "تشخيص محاولة التبديل (منقّح)",
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = CyanSecondary
+                )
+                OutlinedButton(
+                    onClick = {
+                        runCatching {
+                            val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                            cb?.setPrimaryClip(ClipData.newPlainText("Signal Optimizer Diag", diagnostic.toSafeSummary()))
+                            Toast.makeText(context, "تم نسخ تشخيص التبديل", Toast.LENGTH_SHORT).show()
+                        }
+                    },
+                    modifier = Modifier.height(36.dp),
+                    shape = RoundedCornerShape(10.dp)
+                ) {
+                    Icon(Icons.Default.ContentCopy, contentDescription = "نسخ تشخيص التبديل", modifier = Modifier.size(14.dp))
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text("نسخ", style = MaterialTheme.typography.labelSmall)
+                }
+            }
+            DiagnosticKeyValueRow("Before SSID", diagnostic.beforeSsid.ifBlank { "-" })
+            DiagnosticKeyValueRow("Before BSSID", diagnostic.beforeBssidMasked.ifBlank { "-" })
+            DiagnosticKeyValueRow("Before RSSI", if (diagnostic.beforeRssiDbm != 0) "${diagnostic.beforeRssiDbm} dBm" else "-")
+            DiagnosticKeyValueRow("Target SSID", diagnostic.targetSsid.ifBlank { "-" })
+            DiagnosticKeyValueRow("Target BSSID", diagnostic.targetBssidMasked.ifBlank { "-" })
+            DiagnosticKeyValueRow("Target RSSI", if (diagnostic.targetRssiDbm != 0) "${diagnostic.targetRssiDbm} dBm" else "-")
+            DiagnosticKeyValueRow("After SSID", diagnostic.afterSsid.ifBlank { "-" })
+            DiagnosticKeyValueRow("After BSSID", diagnostic.afterBssidMasked.ifBlank { "-" })
+            DiagnosticKeyValueRow("After RSSI", if (diagnostic.afterRssiDbm != 0) "${diagnostic.afterRssiDbm} dBm" else "-")
+            DiagnosticKeyValueRow("Method used", diagnostic.methodUsed.ifBlank { "-" })
+            DiagnosticKeyValueRow("SwitchResult", diagnostic.switchResult.name)
+            DiagnosticKeyValueRow("Reason", WifiSignalOptimizer.redactMacsInText(diagnostic.reason).ifBlank { "-" })
+            DiagnosticKeyValueRow("Verified", if (diagnostic.verified) "نعم" else "لا")
+        }
+    }
+}
+
+@Composable
+private fun DiagnosticKeyValueRow(label: String, value: String) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Text(
+            text = value,
+            fontFamily = JetBrainsMonoFontFamily,
+            fontSize = 11.sp,
+            color = Color.White,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
     }
 }

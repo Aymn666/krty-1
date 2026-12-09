@@ -175,7 +175,16 @@ class SignalOptimizerActivity : ComponentActivity() {
                                 PermissionHelper.openLocationSettings(this@SignalOptimizerActivity)
                             },
                             onOpenWifiSettings = {
-                                CardDispatchCoordinator.openWifiSettings(this@SignalOptimizerActivity)
+                                val (cur, tgt) = when (val s = optimizerState) {
+                                    is SignalOptimizerUiState.FoundBetterAp -> s.currentAp to s.bestAp
+                                    is SignalOptimizerUiState.SwitchOutcomeState -> s.currentAp to s.targetAp
+                                    is SignalOptimizerUiState.SystemApprovalRequired -> null to s.targetAp
+                                    is SignalOptimizerUiState.AlreadyOptimal -> s.currentAp to null
+                                    else -> null to null
+                                }
+                                if (!WifiSignalOptimizer.openSystemWifiChooser(this@SignalOptimizerActivity, cur, tgt)) {
+                                    CardDispatchCoordinator.openWifiSettings(this@SignalOptimizerActivity)
+                                }
                             },
                             onDismiss = {
                                 scanJob?.cancel()

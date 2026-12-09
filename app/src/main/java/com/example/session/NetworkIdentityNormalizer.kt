@@ -12,6 +12,44 @@ object NetworkIdentityNormalizer {
     private const val UNKNOWN_SSID_AR = "شبكة غير معروفة"
     private val DIRECTIONAL_MARKS_REGEX = Regex("[\\u200E\\u200F\\u202A-\\u202E\\u200B\\uFEFF]")
     private val SEPARATORS_REGEX = Regex("[\\s.#_\\-]+")
+    private val IPV4_WITH_OPTIONAL_PORT_REGEX = Regex("^\\d{1,3}(?:\\.\\d{1,3}){3}(?::\\d+)?$")
+    private val PORTAL_HOST_REGEX = Regex("^(?:https?://)?c\\.net(?::\\d+)?(?:/.*)?$", RegexOption.IGNORE_CASE)
+
+    fun isPortalUrlOrHost(raw: String?): Boolean {
+        val trimmed = raw
+            ?.replace(DIRECTIONAL_MARKS_REGEX, "")
+            ?.trim()
+            ?.removeSurrounding("\"")
+            ?.trim()
+            .orEmpty()
+        if (trimmed.isEmpty()) return false
+        val lower = trimmed.lowercase(Locale.ROOT)
+        if (lower.startsWith("http://") || lower.startsWith("https://")) return true
+        if (PORTAL_HOST_REGEX.matches(lower)) return true
+        if (IPV4_WITH_OPTIONAL_PORT_REGEX.matches(lower)) return true
+        if (lower.contains("://") || lower.startsWith("/")) return true
+        if ((lower.contains(".html") || lower.contains(".htm") || lower.contains("/login") || lower.contains("/index") || lower.contains("/status")) &&
+            lower.contains("/")
+        ) {
+            return true
+        }
+        return lower == "c.net" || lower == "localhost"
+    }
+
+    /**
+     * Extracts portal host strictly for diagnostic evidence (`portalHost for evidence only`).
+     * Never use this return value as SSID or providerKey.
+     */
+    fun extractPortalHostForEvidence(portalUrlOrHost: String?): String {
+        val raw = portalUrlOrHost?.trim().orEmpty()
+        if (raw.isBlank()) return ""
+        val parsedHost = runCatching {
+            val normalized = if (raw.contains("://")) raw else "http://$raw"
+            java.net.URI(normalized).host
+        }.getOrNull()?.trim().orEmpty()
+        if (parsedHost.isNotBlank()) return parsedHost.lowercase(Locale.ROOT)
+        return raw.substringBefore('/').substringBefore(':').trim().lowercase(Locale.ROOT)
+    }
 
     fun cleanSsid(rawSsid: String?): String {
         var cleaned = rawSsid
@@ -23,7 +61,8 @@ object NetworkIdentityNormalizer {
         }
         if (cleaned.isBlank() ||
             cleaned.equals(UNKNOWN_SSID, ignoreCase = true) ||
-            cleaned.equals(UNKNOWN_SSID_AR, ignoreCase = true)
+            cleaned.equals(UNKNOWN_SSID_AR, ignoreCase = true) ||
+            isPortalUrlOrHost(cleaned)
         ) {
             return ""
         }

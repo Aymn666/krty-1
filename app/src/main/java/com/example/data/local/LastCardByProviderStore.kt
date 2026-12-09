@@ -19,7 +19,9 @@ import com.example.session.diagnostics.LastCardDiagnosticStore
 import com.example.session.diagnostics.LastCardIdentityResolution
 import com.example.session.diagnostics.LastCardIdentitySource
 import com.example.session.diagnostics.LastCardReadSource
+import com.example.session.diagnostics.LastCardSaveRejectedReason
 import com.example.session.diagnostics.LastCardSaveResultStatus
+import com.example.session.diagnostics.LastCardSuccessEvidence
 import com.example.utils.WifiPortalHelper
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -41,7 +43,9 @@ data class SaveLastCardOutcome(
     val providerKey: String = "",
     val ssid: String = "",
     val storedKey: String = "",
-    val skipReason: String? = null
+    val skipReason: String? = null,
+    val rejectedReason: LastCardSaveRejectedReason = LastCardSaveRejectedReason.NONE,
+    val successEvidence: LastCardSuccessEvidence = LastCardSuccessEvidence.UNKNOWN
 ) {
     val saved: Boolean get() = status == LastCardSaveResultStatus.SUCCESS
 }
@@ -55,6 +59,29 @@ data class LastCardLookupOutcome(
     val disableReason: String = "لا يوجد كرت سابق لهذه الشبكة"
 )
 
+data class PortalSaveVerificationInput(
+    val wasActuallySubmitted: Boolean,
+    val pageUrl: String = "",
+    val hasLoginInput: Boolean = false,
+    val bodyText: String = "",
+    val hasErrorKeywords: Boolean = false,
+    val errorMessage: String = "",
+    val alertMessage: String = "",
+    val hasLogoutControl: Boolean = false,
+    val hasBalanceKeywords: Boolean = false,
+    val balanceText: String = "",
+    val timeLeftText: String = "",
+    val isKnownSuccessUrl: Boolean = false,
+    val hasVerifiedInternetAccess: Boolean = false
+)
+
+data class PortalSaveVerificationDecision(
+    val shouldSave: Boolean,
+    val evidence: LastCardSuccessEvidence = LastCardSuccessEvidence.UNKNOWN,
+    val rejectedReason: LastCardSaveRejectedReason = LastCardSaveRejectedReason.NONE,
+    val reasonMessage: String = ""
+)
+
 /**
  * Single source of truth for storing and retrieving the last successfully used card code
  * per unified Wi-Fi network provider.
@@ -63,16 +90,34 @@ data class LastCardLookupOutcome(
  * - last_card_code_<PROVIDER>
  * - last_card_ssid_<PROVIDER>
  * - last_card_time_<PROVIDER>
+ *
+ * Strict provider isolation rules:
+ * - Never extracts `providerKey` from `portalUrl`, `portalHost`, `gatewayHost`, URL paths, or `c.net`.
+ * - `providerKey` comes solely from `NetworkSessionRepository` or trusted Wi-Fi SSIDs.
+ * - One-time cache cleanup (`last_card_store_schema_version = 2`) purges pre-isolation polluted keys
+ *   without touching Room card history.
  */
 object LastCardByProviderStore {
 
     const val PREFS_NAME = "karti_bubble_fast_prefs"
+    const val KEY_SCHEMA_VERSION = "last_card_store_schema_version"
+    const val CURRENT_SCHEMA_VERSION = 2
+
     private const val KEY_CODE_PREFIX = "last_card_code_"
     private const val KEY_SSID_PREFIX = "last_card_ssid_"
     private const val KEY_TIME_PREFIX = "last_card_time_"
     private const val LEGACY_JSON_KEY = "last_card_by_provider"
     private const val UNKNOWN_SSID = "<unknown ssid>"
     private const val LOG_TAG = "LAST_CARD"
+    private const val SAVE_DEDUPE_WINDOW_MS = 15_000L
+
+    private data class CommittedAttemptFingerprint(
+        val code: String,
+        val providerKey: String,
+        val sessionId: String,
+        val attemptId: String,
+        val committedAtMs: Long
+    )
 
     private val lock = Any()
     private val _updatesFlow = MutableStateFlow(0L)
@@ -81,6 +126,50 @@ object LastCardByProviderStore {
     @Volatile
     private var prefsListenerRegistered = false
 
+    @Volatile
+    private var lastCommittedAttempt: CommittedAttemptFingerprint? = null
+
+    private val explicitPortalErrorPhrases = listOf(
+        "المستخدم غير موجود",
+        "الكرت غير صحيح",
+        "البطاقة غير صحيحة",
+        "رمز الدخول غير صحيح",
+        "رقم الكرت غير صحيح",
+        "غير صحيح",
+        "غير صالح",
+        "منتهي",
+        "منتهية",
+        "انتهت",
+        "نفاد",
+        "نفذ",
+        "مستخدم حاليا",
+        "مستخدم حالياً",
+        "تم استخدام",
+        "لا يوجد رصيد",
+        "مستنفد",
+        "محظور",
+        "موقوف",
+        "معطل",
+        "invalid",
+        "expired",
+        "not found",
+        "wrong",
+        "already in use",
+        "no more",
+        "failed",
+        "denied",
+        "blocked"
+    )
+
+    private val loginPromptPhrases = listOf(
+        "أدخل رقم الكرت",
+        "ادخل رقم الكرت",
+        "ادخل رمز الدخول",
+        "أدخل رمز الدخول",
+        "enter voucher",
+        "enter card"
+    )
+
     // Strong reference so SharedPreferences does not garbage-collect the listener.
     private val prefsChangeListener =
         SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
@@ -88,7 +177,8 @@ object LastCardByProviderStore {
                 key.startsWith(KEY_CODE_PREFIX) ||
                 key.startsWith(KEY_SSID_PREFIX) ||
                 key.startsWith(KEY_TIME_PREFIX) ||
-                key == LEGACY_JSON_KEY
+                key == LEGACY_JSON_KEY ||
+                key == KEY_SCHEMA_VERSION
             ) {
                 bumpVersion()
             }
@@ -115,7 +205,54 @@ object LastCardByProviderStore {
     }
 
     /**
+     * One-time isolation migration (`last_card_store_schema_version = 2`):
+     * Clears only fast Last Card keys (`last_card_code_*`, `last_card_ssid_*`, `last_card_time_*`)
+     * in `karti_bubble_fast_prefs`. Never modifies or deletes Room history.
+     */
+    fun ensureSchemaMigrated(context: Context): Boolean {
+        val appContext = context.applicationContext
+        val sp = prefs(appContext)
+        if (sp.getInt(KEY_SCHEMA_VERSION, 0) >= CURRENT_SCHEMA_VERSION) {
+            return false
+        }
+
+        val removedCount = synchronized(lock) {
+            val currentVersion = sp.getInt(KEY_SCHEMA_VERSION, 0)
+            if (currentVersion >= CURRENT_SCHEMA_VERSION) {
+                return@synchronized -1
+            }
+            val keysToRemove = sp.all.keys.filter { key ->
+                key.startsWith(KEY_CODE_PREFIX) ||
+                    key.startsWith(KEY_SSID_PREFIX) ||
+                    key.startsWith(KEY_TIME_PREFIX) ||
+                    key == LEGACY_JSON_KEY
+            }
+            val editor = sp.edit()
+            for (k in keysToRemove) {
+                editor.remove(k)
+            }
+            editor.putInt(KEY_SCHEMA_VERSION, CURRENT_SCHEMA_VERSION)
+            editor.commit()
+            lastCommittedAttempt = null
+            keysToRemove.size
+        }
+
+        if (removedCount < 0) return false
+        bumpVersion()
+        LastCardDiagnosticStore.getInstance(appContext).recordCacheCleared(removedCount)
+        debugLog("schemaMigrated version=$CURRENT_SCHEMA_VERSION clearedKeys=$removedCount")
+        return true
+    }
+
+    fun resetForTesting() {
+        synchronized(lock) {
+            lastCommittedAttempt = null
+        }
+    }
+
+    /**
      * Centralized provider extraction delegated directly to [NetworkIdentityNormalizer.providerKey].
+     * Strictly refuses portal URLs, portal hosts (e.g. `c.net`), and URL paths.
      */
     fun getProviderKey(ssid: String?): String = NetworkIdentityNormalizer.providerKey(ssid)
 
@@ -129,29 +266,123 @@ object LastCardByProviderStore {
     }
 
     /**
+     * Strict portal login verification deciding whether a post-submit page is genuinely logged in
+     * (never relies on mere URL changes like `/login` -> `/index.html`).
+     */
+    fun evaluatePortalLoginSuccessForSave(
+        input: PortalSaveVerificationInput
+    ): PortalSaveVerificationDecision {
+        if (!input.wasActuallySubmitted) {
+            return PortalSaveVerificationDecision(
+                shouldSave = false,
+                rejectedReason = LastCardSaveRejectedReason.NO_SUCCESS_EVIDENCE,
+                reasonMessage = "not_actually_submitted"
+            )
+        }
+
+        val bodyLower = input.bodyText.lowercase(Locale.ROOT)
+        val combinedErrorLower = buildString {
+            append(input.errorMessage.trim())
+            append(' ')
+            append(input.alertMessage.trim())
+        }.trim().lowercase(Locale.ROOT)
+
+        val explicitErrorMatch = explicitPortalErrorPhrases.any { phrase ->
+            val lowPhrase = phrase.lowercase(Locale.ROOT)
+            combinedErrorLower.contains(lowPhrase) || bodyLower.contains(lowPhrase)
+        }
+        val hasPortalError = input.alertMessage.isNotBlank() ||
+            input.errorMessage.isNotBlank() ||
+            explicitErrorMatch ||
+            (input.hasErrorKeywords && (input.hasLoginInput || !input.hasLogoutControl))
+
+        if (hasPortalError) {
+            return PortalSaveVerificationDecision(
+                shouldSave = false,
+                rejectedReason = LastCardSaveRejectedReason.PORTAL_ERROR_DETECTED,
+                reasonMessage = input.errorMessage.ifBlank { input.alertMessage }.ifBlank { "portal_error_detected" }
+            )
+        }
+
+        val promptVisible = loginPromptPhrases.any { bodyLower.contains(it.lowercase(Locale.ROOT)) } ||
+            (!input.hasLogoutControl && (bodyLower.contains("دخول الإنترنت") || bodyLower.contains("دخول للإنترنت")))
+
+        if (input.hasLoginInput || promptVisible) {
+            return PortalSaveVerificationDecision(
+                shouldSave = false,
+                rejectedReason = LastCardSaveRejectedReason.LOGIN_INPUT_STILL_VISIBLE,
+                reasonMessage = "login_input_or_prompt_visible"
+            )
+        }
+
+        val hasRealBalanceOrTime = input.balanceText.isNotBlank() ||
+            input.timeLeftText.isNotBlank() ||
+            input.hasBalanceKeywords
+
+        val knownStatusUrl = input.isKnownSuccessUrl || WifiPortalHelper.isBalanceOrStatusUrl(input.pageUrl)
+
+        return when {
+            input.hasLogoutControl -> PortalSaveVerificationDecision(
+                shouldSave = true,
+                evidence = LastCardSuccessEvidence.LOGOUT_CONTROL
+            )
+            hasRealBalanceOrTime -> PortalSaveVerificationDecision(
+                shouldSave = true,
+                evidence = LastCardSuccessEvidence.BALANCE_DATA
+            )
+            knownStatusUrl -> PortalSaveVerificationDecision(
+                shouldSave = true,
+                evidence = LastCardSuccessEvidence.STATUS_PAGE
+            )
+            input.hasVerifiedInternetAccess -> PortalSaveVerificationDecision(
+                shouldSave = true,
+                evidence = LastCardSuccessEvidence.INTERNET_ACCESS
+            )
+            else -> PortalSaveVerificationDecision(
+                shouldSave = false,
+                rejectedReason = LastCardSaveRejectedReason.NO_SUCCESS_EVIDENCE,
+                reasonMessage = "no_verified_success_evidence"
+            )
+        }
+    }
+
+    /**
      * Resolves network identity strictly for the "Last Card for This Network" feature.
      * Priority 1: Single [KartiApplication.networkSessionRepository] snapshot when connected & valid.
-     * Priority 2: Safe current-attempt / live-Wi-Fi fallback (never `SettingsDataStore.lastNetworkName`
-     *             and never stale SSIDs after an explicit `NetworkSessionRepository.onWifiLost`).
+     * Priority 2: Safe current-attempt / live-Wi-Fi fallback (never `SettingsDataStore.lastNetworkName`,
+     *             never `portalUrl` / `portalHost` / `c.net`, and never stale SSIDs after `onWifiLost`).
      */
     fun resolveLastCardIdentity(
         context: Context,
         vararg fallbackCandidates: String?,
         allowDetectedCoordinatorFallback: Boolean = true,
-        allowAttemptCandidatesWhenDisconnected: Boolean = false
+        allowAttemptCandidatesWhenDisconnected: Boolean = false,
+        portalUrlHint: String? = null
     ): LastCardIdentityResolution {
         val appContext = context.applicationContext
         val session = readActiveNetworkSession(appContext)
+        val portalHostEvidence = NetworkIdentityNormalizer.extractPortalHostForEvidence(
+            portalUrlHint?.takeIf { it.isNotBlank() } ?: session?.portalUrl
+        )
+        val sessionProvider = if (session != null && session.isWifiConnected && !session.isSsidMissing) {
+            val cleanSessionSsid = cleanRawSsid(session.ssid)
+            session.providerKey.trim().uppercase(Locale.ROOT)
+                .ifBlank { getProviderKey(cleanSessionSsid) }
+        } else {
+            ""
+        }
+
         if (session != null && session.isWifiConnected && !session.isSsidMissing) {
             val cleanSessionSsid = cleanRawSsid(session.ssid)
-            val cleanProvider = session.providerKey.trim().uppercase(Locale.ROOT)
-                .ifBlank { getProviderKey(cleanSessionSsid) }
-            if (cleanSessionSsid.isNotBlank() && cleanProvider.isNotBlank()) {
+            if (cleanSessionSsid.isNotBlank() && sessionProvider.isNotBlank()) {
                 return LastCardIdentityResolution(
                     ssid = cleanSessionSsid,
-                    providerKey = cleanProvider,
+                    providerKey = sessionProvider,
                     source = LastCardIdentitySource.NETWORK_SESSION,
-                    sessionId = session.sessionId
+                    sessionId = session.sessionId,
+                    networkSessionProviderKey = sessionProvider,
+                    portalHostEvidence = portalHostEvidence,
+                    wasPortalHostUsedAsProvider = false
                 )
             }
         }
@@ -167,7 +398,10 @@ object LastCardByProviderStore {
                         ssid = cleaned,
                         providerKey = provider,
                         source = LastCardIdentitySource.LEGACY_FALLBACK,
-                        sessionId = session?.sessionId.orEmpty()
+                        sessionId = session?.sessionId.orEmpty(),
+                        networkSessionProviderKey = sessionProvider,
+                        portalHostEvidence = portalHostEvidence,
+                        wasPortalHostUsedAsProvider = false
                     )
                 }
             }
@@ -181,7 +415,10 @@ object LastCardByProviderStore {
                     ssid = live,
                     providerKey = liveProvider,
                     source = LastCardIdentitySource.LEGACY_FALLBACK,
-                    sessionId = session?.sessionId.orEmpty()
+                    sessionId = session?.sessionId.orEmpty(),
+                    networkSessionProviderKey = sessionProvider,
+                    portalHostEvidence = portalHostEvidence,
+                    wasPortalHostUsedAsProvider = false
                 )
             }
         }
@@ -194,7 +431,10 @@ object LastCardByProviderStore {
                     ssid = detected,
                     providerKey = detectedProvider,
                     source = LastCardIdentitySource.LEGACY_FALLBACK,
-                    sessionId = session?.sessionId.orEmpty()
+                    sessionId = session?.sessionId.orEmpty(),
+                    networkSessionProviderKey = sessionProvider,
+                    portalHostEvidence = portalHostEvidence,
+                    wasPortalHostUsedAsProvider = false
                 )
             }
         }
@@ -203,13 +443,16 @@ object LastCardByProviderStore {
             ssid = "",
             providerKey = "",
             source = LastCardIdentitySource.NONE,
-            sessionId = session?.sessionId.orEmpty()
+            sessionId = session?.sessionId.orEmpty(),
+            networkSessionProviderKey = sessionProvider,
+            portalHostEvidence = portalHostEvidence,
+            wasPortalHostUsedAsProvider = false
         )
     }
 
     /**
      * Synchronously commits the last confirmed card for a provider in SharedPreferences.
-     * Never saves empty/unknown SSIDs or blank codes.
+     * Never saves empty/unknown SSIDs, portal hosts (`c.net`), or blank codes.
      */
     fun saveSuccessfulCard(
         context: Context,
@@ -231,7 +474,7 @@ object LastCardByProviderStore {
 
     /**
      * Commits a verified login card using attempt-frozen identity values (`fixedSsid`, `fixedProviderKey`)
-     * and records privacy-safe diagnostic outcomes.
+     * with strict provider-isolation and single-commit deduplication guards.
      */
     fun saveSuccessfulCardForAttempt(
         context: Context,
@@ -239,25 +482,84 @@ object LastCardByProviderStore {
         fixedProviderKey: String = "",
         cardCode: String,
         identitySource: LastCardIdentitySource = LastCardIdentitySource.LEGACY_FALLBACK,
-        time: Long = System.currentTimeMillis()
+        time: Long = System.currentTimeMillis(),
+        sessionId: String = "",
+        attemptId: String = "",
+        portalHostEvidence: String = "",
+        portalUrlEvidence: String = "",
+        successEvidence: LastCardSuccessEvidence = LastCardSuccessEvidence.UNKNOWN
     ): SaveLastCardOutcome {
         val appContext = context.applicationContext
         ensureListenerRegistered(appContext)
+        ensureSchemaMigrated(appContext)
         val diag = LastCardDiagnosticStore.getInstance(appContext)
+
+        val activeSession = readActiveNetworkSession(appContext)
+        val activeSessionProvider = if (activeSession != null && activeSession.isWifiConnected && !activeSession.isSsidMissing) {
+            activeSession.providerKey.trim().uppercase(Locale.ROOT)
+                .ifBlank { getProviderKey(activeSession.ssid) }
+        } else {
+            ""
+        }
+        val effectiveSessionId = sessionId.ifBlank { activeSession?.sessionId.orEmpty() }
+        val resolvedPortalHost = portalHostEvidence.ifBlank {
+            NetworkIdentityNormalizer.extractPortalHostForEvidence(
+                portalUrlEvidence.ifBlank { activeSession?.portalUrl }
+            )
+        }
 
         val cleanCode = cardCode.trim()
         val maskedCode = maskCardCode(cleanCode)
         val cleanSsid = cleanRawSsid(fixedSsid)
-        val resolvedProvider = fixedProviderKey.trim().uppercase(Locale.ROOT)
-            .ifBlank { getProviderKey(cleanSsid) }
+        val resolvedProvider = if (NetworkIdentityNormalizer.isPortalUrlOrHost(fixedProviderKey)) {
+            ""
+        } else {
+            fixedProviderKey.trim().uppercase(Locale.ROOT)
+        }.ifBlank { getProviderKey(cleanSsid) }
         val keyName = if (resolvedProvider.isNotBlank()) codeKey(resolvedProvider) else ""
+
+        // Duplicate-save suppression guard BEFORE emitting LAST_CARD_SAVE_ATTEMPT or touching prefs
+        if (cleanCode.isNotBlank() && resolvedProvider.isNotBlank()) {
+            val sp = prefs(appContext)
+            val alreadyStoredSameCode = sp.getString(keyName, null)?.trim() == cleanCode
+            val suppressed = synchronized(lock) {
+                val prev = lastCommittedAttempt
+                if (prev != null &&
+                    alreadyStoredSameCode &&
+                    prev.code == cleanCode &&
+                    prev.providerKey == resolvedProvider &&
+                    (time - prev.committedAtMs) in 0L..SAVE_DEDUPE_WINDOW_MS &&
+                    (effectiveSessionId.isBlank() || prev.sessionId.isBlank() || prev.sessionId == effectiveSessionId) &&
+                    (attemptId.isBlank() || prev.attemptId.isBlank() || prev.attemptId == attemptId)
+                ) {
+                    true
+                } else {
+                    false
+                }
+            }
+            if (suppressed) {
+                debugLog("saveSuppressed reason=DUPLICATE_SAVE_SUPPRESSED providerKey=$resolvedProvider")
+                return SaveLastCardOutcome(
+                    status = LastCardSaveResultStatus.SKIPPED,
+                    providerKey = resolvedProvider,
+                    ssid = cleanSsid,
+                    storedKey = keyName,
+                    skipReason = LastCardSaveRejectedReason.DUPLICATE_SAVE_SUPPRESSED.name,
+                    rejectedReason = LastCardSaveRejectedReason.DUPLICATE_SAVE_SUPPRESSED,
+                    successEvidence = successEvidence
+                )
+            }
+        }
 
         diag.recordSaveAttempt(
             ssid = cleanSsid,
             providerKey = resolvedProvider,
             identitySource = identitySource,
             storedKey = keyName,
-            maskedCode = maskedCode
+            maskedCode = maskedCode,
+            networkSessionProviderKey = activeSessionProvider,
+            portalHostEvidence = resolvedPortalHost,
+            successEvidence = successEvidence
         )
 
         if (cleanCode.isBlank()) {
@@ -268,7 +570,10 @@ object LastCardByProviderStore {
                 identitySource = identitySource,
                 storedKey = keyName,
                 maskedCode = "",
-                reason = "card_code_blank"
+                reason = "card_code_blank",
+                rejectedReason = LastCardSaveRejectedReason.NO_CARD_CODE,
+                networkSessionProviderKey = activeSessionProvider,
+                portalHostEvidence = resolvedPortalHost
             )
             debugLog("saveSkipped reason=card_code_blank providerKey='$resolvedProvider'")
             return SaveLastCardOutcome(
@@ -276,12 +581,14 @@ object LastCardByProviderStore {
                 providerKey = resolvedProvider,
                 ssid = cleanSsid,
                 storedKey = keyName,
-                skipReason = "card_code_blank"
+                skipReason = "card_code_blank",
+                rejectedReason = LastCardSaveRejectedReason.NO_CARD_CODE
             )
         }
 
         if (cleanSsid.isBlank() ||
             cleanSsid.equals(UNKNOWN_SSID, ignoreCase = true) ||
+            NetworkIdentityNormalizer.isPortalUrlOrHost(fixedSsid) ||
             resolvedProvider.isBlank()
         ) {
             diag.recordSaveSkipped(
@@ -291,7 +598,10 @@ object LastCardByProviderStore {
                 identitySource = identitySource,
                 storedKey = keyName,
                 maskedCode = maskedCode,
-                reason = "network_identity_missing"
+                reason = "network_identity_missing",
+                rejectedReason = LastCardSaveRejectedReason.NO_TRUSTED_SSID,
+                networkSessionProviderKey = activeSessionProvider,
+                portalHostEvidence = resolvedPortalHost
             )
             debugLog("saveSkipped reason=network_identity_missing ssid='$cleanSsid' providerKey='$resolvedProvider'")
             return SaveLastCardOutcome(
@@ -299,19 +609,54 @@ object LastCardByProviderStore {
                 providerKey = resolvedProvider,
                 ssid = cleanSsid,
                 storedKey = keyName,
-                skipReason = "network_identity_missing"
+                skipReason = "network_identity_missing",
+                rejectedReason = LastCardSaveRejectedReason.NO_TRUSTED_SSID
+            )
+        }
+
+        if (activeSessionProvider.isNotBlank() && resolvedProvider != activeSessionProvider) {
+            diag.recordSaveRejected(
+                ssid = cleanSsid,
+                providerKey = resolvedProvider,
+                identitySource = identitySource,
+                storedKey = keyName,
+                maskedCode = maskedCode,
+                rejectedReason = LastCardSaveRejectedReason.PROVIDER_MISMATCH,
+                networkSessionProviderKey = activeSessionProvider,
+                portalHostEvidence = resolvedPortalHost,
+                reason = "provider_mismatch session=$activeSessionProvider target=$resolvedProvider"
+            )
+            debugLog("saveRejected reason=PROVIDER_MISMATCH session=$activeSessionProvider target=$resolvedProvider")
+            return SaveLastCardOutcome(
+                status = LastCardSaveResultStatus.SKIPPED,
+                providerKey = resolvedProvider,
+                ssid = cleanSsid,
+                storedKey = keyName,
+                skipReason = LastCardSaveRejectedReason.PROVIDER_MISMATCH.name,
+                rejectedReason = LastCardSaveRejectedReason.PROVIDER_MISMATCH
             )
         }
 
         val committed = synchronized(lock) {
-            runCatching {
+            val committedOk = runCatching {
                 prefs(appContext)
                     .edit()
+                    .putInt(KEY_SCHEMA_VERSION, CURRENT_SCHEMA_VERSION)
                     .putString(keyName, cleanCode)
                     .putString(ssidKey(resolvedProvider), cleanSsid)
                     .putLong(timeKey(resolvedProvider), time)
                     .commit()
             }.getOrDefault(false)
+            if (committedOk) {
+                lastCommittedAttempt = CommittedAttemptFingerprint(
+                    code = cleanCode,
+                    providerKey = resolvedProvider,
+                    sessionId = effectiveSessionId,
+                    attemptId = attemptId,
+                    committedAtMs = time
+                )
+            }
+            committedOk
         }
 
         if (committed) {
@@ -322,16 +667,21 @@ object LastCardByProviderStore {
                 identitySource = identitySource,
                 storedKey = keyName,
                 maskedCode = maskedCode,
-                savedTimeMs = time
+                savedTimeMs = time,
+                networkSessionProviderKey = activeSessionProvider,
+                portalHostEvidence = resolvedPortalHost,
+                successEvidence = successEvidence
             )
             debugLog(
-                "saveResult providerKey=$resolvedProvider ssid='$cleanSsid' masked=$maskedCode committed=true"
+                "saveResult providerKey=$resolvedProvider ssid='$cleanSsid' masked=$maskedCode evidence=$successEvidence committed=true"
             )
             return SaveLastCardOutcome(
                 status = LastCardSaveResultStatus.SUCCESS,
                 providerKey = resolvedProvider,
                 ssid = cleanSsid,
-                storedKey = keyName
+                storedKey = keyName,
+                rejectedReason = LastCardSaveRejectedReason.NONE,
+                successEvidence = successEvidence
             )
         } else {
             diag.recordSaveFailed(
@@ -340,7 +690,10 @@ object LastCardByProviderStore {
                 identitySource = identitySource,
                 storedKey = keyName,
                 maskedCode = maskedCode,
-                reason = "shared_prefs_commit_returned_false"
+                reason = "shared_prefs_commit_returned_false",
+                rejectedReason = LastCardSaveRejectedReason.COMMIT_FAILED,
+                networkSessionProviderKey = activeSessionProvider,
+                portalHostEvidence = resolvedPortalHost
             )
             debugLog("saveFailed providerKey=$resolvedProvider ssid='$cleanSsid' committed=false")
             return SaveLastCardOutcome(
@@ -348,7 +701,8 @@ object LastCardByProviderStore {
                 providerKey = resolvedProvider,
                 ssid = cleanSsid,
                 storedKey = keyName,
-                skipReason = "shared_prefs_commit_returned_false"
+                skipReason = "shared_prefs_commit_returned_false",
+                rejectedReason = LastCardSaveRejectedReason.COMMIT_FAILED
             )
         }
     }
@@ -356,6 +710,7 @@ object LastCardByProviderStore {
     fun getLastCard(context: Context, ssid: String): LastProviderCard? {
         val appContext = context.applicationContext
         ensureListenerRegistered(appContext)
+        ensureSchemaMigrated(appContext)
 
         val cleanSsid = cleanRawSsid(ssid)
         val providerKey = getProviderKey(cleanSsid)
@@ -368,6 +723,12 @@ object LastCardByProviderStore {
     fun getLastCardByProvider(context: Context, providerKey: String): LastProviderCard? {
         val appContext = context.applicationContext
         ensureListenerRegistered(appContext)
+        ensureSchemaMigrated(appContext)
+
+        if (NetworkIdentityNormalizer.isPortalUrlOrHost(providerKey)) {
+            debugLog("readSkipped reason=portal_host_not_allowed")
+            return null
+        }
 
         val normalizedKey = providerKey.trim().uppercase(Locale.ROOT)
         if (normalizedKey.isBlank()) {
@@ -377,7 +738,7 @@ object LastCardByProviderStore {
 
         val sp = prefs(appContext)
 
-        // 1. Direct flat key read
+        // Strict flat key read for exact isolated providerKey ONLY
         val directCode = sp.getString(codeKey(normalizedKey), null)?.trim().orEmpty()
         if (directCode.isNotBlank()) {
             val savedSsid = sp.getString(ssidKey(normalizedKey), null)?.trim().orEmpty()
@@ -393,55 +754,13 @@ object LastCardByProviderStore {
             )
         }
 
-        // 2. Flexible scan across flat keys (e.g. non-standard custom provider substrings)
-        if (normalizedKey.length >= 3) {
-            val flexibleMatch = runCatching {
-                sp.all.entries
-                    .asSequence()
-                    .filter { (k, v) -> k.startsWith(KEY_CODE_PREFIX) && v is String && v.isNotBlank() }
-                    .mapNotNull { (k, v) ->
-                        val savedKey = k.removePrefix(KEY_CODE_PREFIX).trim().uppercase(Locale.ROOT)
-                        val code = (v as String).trim()
-                        if (savedKey.length >= 3 &&
-                            (normalizedKey.contains(savedKey) || savedKey.contains(normalizedKey))
-                        ) {
-                            LastProviderCard(
-                                code = code,
-                                ssid = sp.getString(ssidKey(savedKey), null)?.trim().orEmpty(),
-                                time = sp.getLong(timeKey(savedKey), 0L),
-                                providerKey = savedKey
-                            )
-                        } else {
-                            null
-                        }
-                    }
-                    .maxByOrNull { it.time }
-            }.getOrNull()
-
-            if (flexibleMatch != null) {
-                debugLog(
-                    "readHit source=flat_flex queryKey=$normalizedKey matchedKey=${flexibleMatch.providerKey} masked=${maskCardCode(flexibleMatch.code)}"
-                )
-                return flexibleMatch
-            }
-        }
-
-        // 3. One-time migration from legacy JSON key if present
-        val migratedLegacy = tryMigrateLegacyJsonEntry(appContext, sp, normalizedKey)
-        if (migratedLegacy != null) {
-            debugLog(
-                "readHit source=legacy_json_migrated providerKey=$normalizedKey masked=${maskCardCode(migratedLegacy.code)}"
-            )
-            return migratedLegacy
-        }
-
         debugLog("readMiss source=prefs providerKey=$normalizedKey")
         return null
     }
 
     /**
      * Synchronous Quick-Menu lookup backed by `NetworkSessionRepository` first, then safe fallback.
-     * Matches purely by unified `providerKey` (`last_card_code_<PROVIDER>`), never full SSID equality.
+     * Matches purely by unified `providerKey` (`last_card_code_<PROVIDER>`).
      */
     fun readQuickMenuCardSync(
         context: Context,
@@ -449,6 +768,7 @@ object LastCardByProviderStore {
         emitDiagnostics: Boolean = true
     ): LastCardLookupOutcome {
         val appContext = context.applicationContext
+        ensureSchemaMigrated(appContext)
         val identity = resolveLastCardIdentity(
             context = appContext,
             *liveHints,
@@ -470,7 +790,9 @@ object LastCardByProviderStore {
                     lastSavedSsid = "",
                     readSource = LastCardReadSource.NONE,
                     buttonDisableReason = reason,
-                    emitBubbleRefresh = true
+                    emitBubbleRefresh = true,
+                    networkSessionProviderKey = identity.networkSessionProviderKey,
+                    portalHostEvidence = identity.portalHostEvidence
                 )
             }
             return LastCardLookupOutcome(
@@ -502,7 +824,9 @@ object LastCardByProviderStore {
                     lastSavedSsid = match.ssid,
                     readSource = LastCardReadSource.SHARED_PREFERENCES,
                     buttonDisableReason = "مفعّل",
-                    emitBubbleRefresh = true
+                    emitBubbleRefresh = true,
+                    networkSessionProviderKey = identity.networkSessionProviderKey,
+                    portalHostEvidence = identity.portalHostEvidence
                 )
             }
             return LastCardLookupOutcome(
@@ -529,7 +853,9 @@ object LastCardByProviderStore {
                 lastSavedSsid = "",
                 readSource = LastCardReadSource.NONE,
                 buttonDisableReason = reason,
-                emitBubbleRefresh = true
+                emitBubbleRefresh = true,
+                networkSessionProviderKey = identity.networkSessionProviderKey,
+                portalHostEvidence = identity.portalHostEvidence
             )
         }
         return LastCardLookupOutcome(
@@ -543,12 +869,15 @@ object LastCardByProviderStore {
     }
 
     /**
-     * Full Quick-Menu lookup: reads SharedPreferences first and checks Room fallback once if absent.
+     * Full Quick-Menu lookup: reads verified `SharedPreferences` keys only.
+     * Automatic Room fallback migration is intentionally disabled by default so unverified
+     * `isAutoSubmitted` rows (e.g. Accessibility fill-only marks) never re-pollute isolated providers.
      */
     suspend fun loadLastCardForQuickMenu(
         context: Context,
         vararg liveHints: String?,
-        emitDiagnostics: Boolean = true
+        emitDiagnostics: Boolean = true,
+        allowRoomAutoMigration: Boolean = false
     ): LastCardLookupOutcome {
         val appContext = context.applicationContext
         val syncOutcome = readQuickMenuCardSync(
@@ -570,14 +899,16 @@ object LastCardByProviderStore {
                     lastSavedSsid = syncOutcome.card.ssid,
                     readSource = LastCardReadSource.SHARED_PREFERENCES,
                     buttonDisableReason = "مفعّل",
-                    emitBubbleRefresh = true
+                    emitBubbleRefresh = true,
+                    networkSessionProviderKey = syncOutcome.identity.networkSessionProviderKey,
+                    portalHostEvidence = syncOutcome.identity.portalHostEvidence
                 )
             }
             return syncOutcome
         }
 
         val providerKey = syncOutcome.identity.providerKey
-        if (providerKey.isNotBlank()) {
+        if (allowRoomAutoMigration && providerKey.isNotBlank()) {
             val migrated = findRoomFallbackAndMigrate(
                 context = appContext,
                 ssidOrProvider = syncOutcome.identity.ssid.ifBlank { providerKey }
@@ -598,7 +929,9 @@ object LastCardByProviderStore {
                         readSource = LastCardReadSource.ROOM_MIGRATION,
                         buttonDisableReason = "مفعّل",
                         emitBubbleRefresh = true,
-                        migratedFromRoom = true
+                        migratedFromRoom = true,
+                        networkSessionProviderKey = syncOutcome.identity.networkSessionProviderKey,
+                        portalHostEvidence = syncOutcome.identity.portalHostEvidence
                     )
                 }
                 return LastCardLookupOutcome(
@@ -625,27 +958,31 @@ object LastCardByProviderStore {
                 lastSavedSsid = "",
                 readSource = LastCardReadSource.NONE,
                 buttonDisableReason = syncOutcome.disableReason,
-                emitBubbleRefresh = true
+                emitBubbleRefresh = true,
+                networkSessionProviderKey = syncOutcome.identity.networkSessionProviderKey,
+                portalHostEvidence = syncOutcome.identity.portalHostEvidence
             )
         }
         return syncOutcome
     }
 
     /**
-     * Fallback lookup in Room for confirmed/submitted cards (`isAutoSubmitted == true`, ordered by scannedAt DESC).
-     * Never matches rows with blank `networkName`; migrates a valid match once into SharedPreferences flat keys.
+     * Explicit Room fallback helper. Requires `isAutoSubmitted == true`, non-blank `networkName`,
+     * and exact matching `providerKey`. Not invoked automatically during Quick Menu reads.
      */
     suspend fun findRoomFallbackAndMigrate(
         context: Context,
         ssidOrProvider: String
     ): LastProviderCard? {
         val appContext = context.applicationContext
+        ensureSchemaMigrated(appContext)
+        if (NetworkIdentityNormalizer.isPortalUrlOrHost(ssidOrProvider)) return null
+
         val targetKey = getProviderKey(ssidOrProvider).ifBlank {
             ssidOrProvider.trim().uppercase(Locale.ROOT)
         }
         if (targetKey.isBlank()) return null
 
-        // Re-check prefs synchronously first
         getLastCardByProvider(appContext, targetKey)?.let { return it }
 
         val app = appContext as? KartiApplication ?: return null
@@ -670,6 +1007,7 @@ object LastCardByProviderStore {
             runCatching {
                 prefs(appContext)
                     .edit()
+                    .putInt(KEY_SCHEMA_VERSION, CURRENT_SCHEMA_VERSION)
                     .putString(migratedKey, cleanCode)
                     .putString(ssidKey(targetKey), cleanNet)
                     .putLong(timeKey(targetKey), matchingRecord.scannedAt)
@@ -733,7 +1071,13 @@ object LastCardByProviderStore {
     }
 
     fun resolveBestNetworkSsid(context: Context, vararg candidates: String?): String {
-        val live = resolveCurrentWifiSsid(context)
+        val appContext = context.applicationContext
+        val session = readActiveNetworkSession(appContext)
+        if (session != null && session.isWifiConnected && !session.isSsidMissing) {
+            val sessionSsid = cleanRawSsid(session.ssid)
+            if (sessionSsid.isNotBlank()) return sessionSsid
+        }
+        val live = resolveCurrentWifiSsid(appContext)
         if (live.isNotBlank()) return live
         for (candidate in candidates) {
             val cleaned = cleanRawSsid(candidate)
@@ -751,47 +1095,6 @@ object LastCardByProviderStore {
             ?.value
     }
 
-    private fun tryMigrateLegacyJsonEntry(
-        appContext: Context,
-        sp: SharedPreferences,
-        targetKey: String
-    ): LastProviderCard? {
-        val rawJson = sp.getString(LEGACY_JSON_KEY, null).orEmpty()
-        if (rawJson.isBlank()) return null
-
-        val match = runCatching {
-            val root = JSONObject(rawJson)
-            val keys = root.keys()
-            var best: LastProviderCard? = null
-            while (keys.hasNext()) {
-                val rawKey = keys.next()
-                val obj = root.optJSONObject(rawKey) ?: continue
-                val code = obj.optString("code", "").trim()
-                val rawSsid = cleanRawSsid(obj.optString("ssid", ""))
-                val time = obj.optLong("time", 0L)
-                val resolvedKey = getProviderKey(rawSsid).ifBlank { rawKey.trim().uppercase(Locale.ROOT) }
-                if (code.isNotBlank() && resolvedKey == targetKey) {
-                    best = LastProviderCard(
-                        code = code,
-                        ssid = rawSsid.ifBlank { targetKey },
-                        time = time,
-                        providerKey = targetKey
-                    )
-                    break
-                }
-            }
-            best
-        }.getOrNull() ?: return null
-
-        saveSuccessfulCard(
-            context = appContext,
-            ssid = match.ssid.ifBlank { targetKey },
-            cardCode = match.code,
-            time = match.time.takeIf { it > 0L } ?: System.currentTimeMillis()
-        )
-        return match
-    }
-
     private fun prefs(context: Context): SharedPreferences =
         context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
@@ -805,4 +1108,3 @@ object LastCardByProviderStore {
         }
     }
 }
-

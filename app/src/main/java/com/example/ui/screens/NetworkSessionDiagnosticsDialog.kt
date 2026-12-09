@@ -76,7 +76,9 @@ import com.example.session.diagnostics.LastCardDiagnosticEventType
 import com.example.session.diagnostics.LastCardDiagnosticSnapshot
 import com.example.session.diagnostics.LastCardDiagnosticStore
 import com.example.session.diagnostics.LastCardReadSource
+import com.example.session.diagnostics.LastCardSaveRejectedReason
 import com.example.session.diagnostics.LastCardSaveResultStatus
+import com.example.session.diagnostics.LastCardSuccessEvidence
 import com.example.session.diagnostics.NetworkSessionShadowDiagnosticEvent
 import com.example.session.diagnostics.NetworkSessionShadowDiagnosticStore
 import com.example.session.diagnostics.ShadowDiagnosticEventType
@@ -91,6 +93,8 @@ import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.theme.MidnightBg
 import com.example.ui.theme.ReemKufiFontFamily
 import com.example.utils.PermissionHelper
+import com.example.utils.SwitchDiagnosticReport
+import com.example.utils.WifiSignalOptimizer
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
@@ -128,6 +132,7 @@ fun NetworkSessionDiagnosticsDialog(
     val lastCardSnapshot by lastCardDiagStore.snapshot.collectAsStateWithLifecycle()
     val lastCardEvents by lastCardDiagStore.events.collectAsStateWithLifecycle()
     val lastCardStoreVersion by LastCardByProviderStore.updatesFlow.collectAsStateWithLifecycle()
+    val switchDiagnostic by WifiSignalOptimizer.lastSwitchDiagnostic.collectAsStateWithLifecycle()
 
     var liveLookup by remember {
         mutableStateOf(
@@ -384,6 +389,12 @@ fun NetworkSessionDiagnosticsDialog(
                             )
                         }
 
+                        switchDiagnostic?.let { diagReport ->
+                            item(key = "switch_diagnostic_card") {
+                                SwitchDiagnosticSummaryCard(report = diagReport)
+                            }
+                        }
+
                         item(key = "events_header") {
                             Text(
                                 text = "سجل أحداث الشبكة (${events.size})",
@@ -530,6 +541,13 @@ private fun LastCardDiagnosticSnapshotCard(
         ?: storedSnapshot.lastSavedSsid.ifBlank { "-" }
     val readSource = if (liveLookup.card != null) liveLookup.readSource else storedSnapshot.readSource
     val disableReason = if (cardFound) "مفعّل" else liveLookup.disableReason.ifBlank { storedSnapshot.buttonDisableReason }
+    val sessionProviderKey = liveLookup.identity.networkSessionProviderKey
+        .ifBlank { storedSnapshot.networkSessionProviderKey }
+        .ifBlank { "-" }
+    val storageProviderKey = activeProvider
+    val portalHostEvidence = liveLookup.identity.portalHostEvidence
+        .ifBlank { storedSnapshot.portalHostEvidence }
+        .ifBlank { "-" }
 
     Card(
         modifier = Modifier
@@ -552,7 +570,11 @@ private fun LastCardDiagnosticSnapshotCard(
 
             SnapshotRow("SSID القائمة العائمة", activeSsid)
             SnapshotRow("providerKey", activeProvider)
-            SnapshotRow("مصدر الهوية", liveLookup.identity.source.name)
+            SnapshotRow("Provider identity source", liveLookup.identity.source.name)
+            SnapshotRow("providerKey from NetworkSession", sessionProviderKey)
+            SnapshotRow("providerKey used for storage", storageProviderKey)
+            SnapshotRow("portalHost for evidence only", portalHostEvidence)
+            SnapshotRow("Was portalHost used as provider?", if (storedSnapshot.wasPortalHostUsedAsProvider) "نعم" else "لا")
             SnapshotRow("Stored key", storedKeyName)
             SnapshotRow("وجود المفتاح", if (keyExists) "نعم" else "لا")
             SnapshotRow("Card found", if (cardFound) "نعم" else "لا")
@@ -565,6 +587,8 @@ private fun LastCardDiagnosticSnapshotCard(
             SnapshotRow("مصدر النتيجة", readSource.name)
             SnapshotRow("سبب تعطيل الزر", disableReason)
             SnapshotRow("Last save result", storedSnapshot.lastSaveResult.name)
+            SnapshotRow("Success evidence", storedSnapshot.successEvidence.name)
+            SnapshotRow("Last save rejected reason", storedSnapshot.lastSaveRejectedReason.name)
             if (!storedSnapshot.lastSaveSkipReason.isNullOrBlank()) {
                 SnapshotRow("سبب تخطي/فشل الحفظ", storedSnapshot.lastSaveSkipReason)
             }
@@ -580,9 +604,11 @@ private fun LastCardDiagnosticEventCard(
         LastCardDiagnosticEventType.LAST_CARD_SAVE_SUCCESS,
         LastCardDiagnosticEventType.LAST_CARD_READ_FOUND -> EmeraldPrimary
         LastCardDiagnosticEventType.LAST_CARD_ROOM_FALLBACK_FOUND,
+        LastCardDiagnosticEventType.LAST_CARD_CACHE_CLEARED_FOR_PROVIDER_ISOLATION_FIX,
         LastCardDiagnosticEventType.LAST_CARD_BUBBLE_REFRESH -> CyanSecondary
         LastCardDiagnosticEventType.LAST_CARD_SAVE_SKIPPED_NO_CODE,
         LastCardDiagnosticEventType.LAST_CARD_SAVE_SKIPPED_NO_NETWORK,
+        LastCardDiagnosticEventType.LAST_CARD_SAVE_REJECTED,
         LastCardDiagnosticEventType.LAST_CARD_READ_NOT_FOUND -> AmberWarning
         LastCardDiagnosticEventType.LAST_CARD_SAVE_FAILED -> MaterialTheme.colorScheme.error
         LastCardDiagnosticEventType.LAST_CARD_SAVE_ATTEMPT -> Color.White
@@ -609,10 +635,46 @@ private fun LastCardDiagnosticEventCard(
             if (event.ssid.isNotBlank()) EventLine("SSID", event.ssid)
             if (event.providerKey.isNotBlank()) EventLine("providerKey", event.providerKey)
             EventLine("Identity source", event.identitySource.name)
+            if (event.portalHostEvidence.isNotBlank()) EventLine("portalHost (evidence only)", event.portalHostEvidence)
+            if (event.successEvidence != LastCardSuccessEvidence.UNKNOWN) EventLine("Success evidence", event.successEvidence.name)
+            if (event.rejectedReason != LastCardSaveRejectedReason.NONE) EventLine("Rejected reason", event.rejectedReason.name)
             if (event.storedKey.isNotBlank()) EventLine("Stored key", event.storedKey)
             if (event.maskedCode.isNotBlank()) EventLine("Card", event.maskedCode)
             if (event.readSource != LastCardReadSource.NONE) EventLine("Read source", event.readSource.name)
             if (!event.reason.isNullOrBlank()) EventLine("Reason", event.reason)
+        }
+    }
+}
+
+@Composable
+private fun SwitchDiagnosticSummaryCard(report: SwitchDiagnosticReport) {
+    Card(
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(1.dp, CyanSecondary.copy(alpha = 0.38f), RoundedCornerShape(16.dp))
+            .testTag("switch_diag_summary_card"),
+        colors = CardDefaults.cardColors(containerColor = ElevatedNavyCard),
+        shape = RoundedCornerShape(16.dp)
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(5.dp)
+        ) {
+            Text(
+                text = "تشخيص محاولة التبديل (قناص الإشارة)",
+                style = MaterialTheme.typography.titleSmall,
+                color = CyanSecondary,
+                fontWeight = FontWeight.Bold
+            )
+            SnapshotRow("Before SSID", report.beforeSsid.ifBlank { "-" })
+            SnapshotRow("Before BSSID", report.beforeBssidMasked.ifBlank { "-" })
+            SnapshotRow("Target SSID", report.targetSsid.ifBlank { "-" })
+            SnapshotRow("Target BSSID", report.targetBssidMasked.ifBlank { "-" })
+            SnapshotRow("After SSID", report.afterSsid.ifBlank { "-" })
+            SnapshotRow("After BSSID", report.afterBssidMasked.ifBlank { "-" })
+            SnapshotRow("Method", report.methodUsed.ifBlank { "-" })
+            SnapshotRow("SwitchResult", report.switchResult.name)
+            SnapshotRow("Verified", if (report.verified) "نعم" else "لا")
         }
     }
 }
@@ -791,7 +853,10 @@ private fun buildSafeReport(
             ssidUnavailableReason = reason
         ) ?: "Context غير متوقع: تعذر الوصول إلى مخزن تشخيص جلسة الشبكة."
         val lastCardSection = lastCardStore?.exportSafeSummary().orEmpty()
-        if (lastCardSection.isBlank()) networkSection else "$networkSection\n\n$lastCardSection"
+        val switchSection = WifiSignalOptimizer.lastSwitchDiagnostic.value?.toSafeSummary().orEmpty()
+        listOf(networkSection, lastCardSection, switchSection)
+            .filter { it.isNotBlank() }
+            .joinToString("\n\n")
     }.getOrDefault("تعذر تجهيز تقرير تشخيص جلسة الشبكة.")
 }
 

@@ -103,6 +103,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.local.KartiSettings
 import com.example.data.local.LastCardByProviderStore
+import com.example.data.local.PortalSaveVerificationInput
 import com.example.data.local.SaveLastCardOutcome
 import com.example.ocr.OcrAnalyzer
 import com.example.ocr.OcrScanState
@@ -110,7 +111,10 @@ import com.example.service.CardDispatchCoordinator
 import com.example.service.OcrLiveStatusBanner
 import com.example.service.OverlayBubbleService
 import com.example.session.NetworkIdentityNormalizer
+import com.example.session.diagnostics.LastCardDiagnosticStore
 import com.example.session.diagnostics.LastCardIdentitySource
+import com.example.session.diagnostics.LastCardSaveRejectedReason
+import com.example.session.diagnostics.LastCardSuccessEvidence
 import com.example.ui.components.CameraScannerViewfinderBox
 import com.example.ui.components.ScannedCodeReviewPanel
 import com.example.ui.theme.AmberWarning
@@ -214,25 +218,69 @@ class PortalBrowserActivity : ComponentActivity() {
             submittedNetworkName: String,
             submittedProviderKey: String,
             submittedIdentitySource: LastCardIdentitySource,
-            fallbackNetworkName: String = ""
+            fallbackNetworkName: String = "",
+            pageUrl: String = "",
+            attemptId: String = "",
+            successEvidence: LastCardSuccessEvidence = LastCardSuccessEvidence.UNKNOWN,
+            explicitVerificationInput: PortalSaveVerificationInput? = null
         ): SaveLastCardOutcome? {
-            if (!wasActuallySubmitted || !isConfirmedStatusPage || hasPortalError) {
-                return null
-            }
             val code = submittedCardCode?.trim().orEmpty()
+            val appContext = context.applicationContext
+            val effectiveEvidence: LastCardSuccessEvidence
+
+            if (explicitVerificationInput != null) {
+                val decision = LastCardByProviderStore.evaluatePortalLoginSuccessForSave(explicitVerificationInput)
+                if (!decision.shouldSave) {
+                    val diag = LastCardDiagnosticStore.getInstance(appContext)
+                    val resolvedForDiag = LastCardByProviderStore.resolveLastCardIdentity(
+                        context = appContext,
+                        submittedNetworkName,
+                        fallbackNetworkName,
+                        allowDetectedCoordinatorFallback = true,
+                        allowAttemptCandidatesWhenDisconnected = true,
+                        portalUrlHint = explicitVerificationInput.pageUrl.ifBlank { pageUrl }
+                    )
+                    diag.recordSaveRejected(
+                        ssid = resolvedForDiag.ssid.ifBlank { submittedNetworkName },
+                        providerKey = resolvedForDiag.providerKey.ifBlank { submittedProviderKey },
+                        identitySource = resolvedForDiag.source,
+                        storedKey = resolvedForDiag.providerKey.ifBlank { submittedProviderKey }
+                            .takeIf { it.isNotBlank() }?.let { LastCardByProviderStore.codeKey(it) }.orEmpty(),
+                        maskedCode = LastCardByProviderStore.maskCardCode(code),
+                        rejectedReason = decision.rejectedReason,
+                        networkSessionProviderKey = resolvedForDiag.networkSessionProviderKey,
+                        portalHostEvidence = NetworkIdentityNormalizer.extractPortalHostForEvidence(
+                            explicitVerificationInput.pageUrl.ifBlank { pageUrl }
+                        ),
+                        reason = decision.reasonMessage.ifBlank { decision.rejectedReason.name }
+                    )
+                    return null
+                }
+                effectiveEvidence = decision.evidence
+            } else {
+                if (!wasActuallySubmitted || !isConfirmedStatusPage || hasPortalError) {
+                    return null
+                }
+                effectiveEvidence = successEvidence
+            }
+
             if (code.isBlank()) return null
 
-            val appContext = context.applicationContext
             val liveIdentity = LastCardByProviderStore.resolveLastCardIdentity(
                 context = appContext,
                 submittedNetworkName,
                 fallbackNetworkName,
                 allowDetectedCoordinatorFallback = true,
-                allowAttemptCandidatesWhenDisconnected = true
+                allowAttemptCandidatesWhenDisconnected = true,
+                portalUrlHint = pageUrl
             )
-            val finalSsid = liveIdentity.ssid.ifBlank { submittedNetworkName }
+            val finalSsid = liveIdentity.ssid.ifBlank {
+                submittedNetworkName.takeUnless { NetworkIdentityNormalizer.isPortalUrlOrHost(it) }.orEmpty()
+            }
             val finalProvider = liveIdentity.providerKey.ifBlank {
-                submittedProviderKey.ifBlank { NetworkIdentityNormalizer.providerKey(finalSsid) }
+                submittedProviderKey.takeUnless { NetworkIdentityNormalizer.isPortalUrlOrHost(it) }
+                    .orEmpty()
+                    .ifBlank { NetworkIdentityNormalizer.providerKey(finalSsid) }
             }
             val finalSource = if (liveIdentity.source != LastCardIdentitySource.NONE) {
                 liveIdentity.source
@@ -244,7 +292,12 @@ class PortalBrowserActivity : ComponentActivity() {
                 fixedSsid = finalSsid,
                 fixedProviderKey = finalProvider,
                 cardCode = code,
-                identitySource = finalSource
+                identitySource = finalSource,
+                sessionId = liveIdentity.sessionId,
+                attemptId = attemptId,
+                portalHostEvidence = liveIdentity.portalHostEvidence,
+                portalUrlEvidence = pageUrl,
+                successEvidence = effectiveEvidence
             )
         }
     }
@@ -286,6 +339,7 @@ private fun PortalBrowserScreen(
     var submittedNetworkName by remember { mutableStateOf("") }
     var submittedProviderKey by remember { mutableStateOf("") }
     var submittedIdentitySource by remember { mutableStateOf(LastCardIdentitySource.NONE) }
+    var submissionAttemptSeq by remember { mutableIntStateOf(0) }
     var savedSuccessForCurrentSubmission by remember { mutableStateOf(false) }
     var isOnBalancePage by remember { mutableStateOf(false) }
     var balancePromptDismissed by remember { mutableStateOf(false) }
@@ -329,7 +383,7 @@ private fun PortalBrowserScreen(
 
     fun evaluatePortalState(view: WebView?) {
         val wv = view ?: return
-        wv.evaluateJavascript(WifiPortalHelper.buildBalancePageCheckScript()) { raw ->
+        wv.evaluateJavascript(WifiPortalHelper.buildSilentInspectorScript()) { raw ->
             val cleaned = raw?.trim()?.let {
                 if (it.startsWith("\"") && it.endsWith("\"")) {
                     runCatching { JSONObject("{\"v\":$it}").getString("v") }.getOrDefault(it)
@@ -337,54 +391,119 @@ private fun PortalBrowserScreen(
             } ?: return@evaluateJavascript
 
             val json = runCatching { JSONObject(cleaned) }.getOrNull() ?: return@evaluateJavascript
-            val hasLoginInput = json.optBoolean("hasLoginInput", true)
-            val hasBalanceKeywords = json.optBoolean("hasBalanceKeywords", false)
-            val hasErrorKeywords = json.optBoolean("hasErrorKeywords", false)
-            val extractedError = json.optString("errorMessage", "").trim()
-            val pageUrl = json.optString("url", currentUrl)
+            wv.evaluateJavascript(
+                "(function(){try{return (document.body&&document.body.innerText)?document.body.innerText.slice(0,1600):'';}catch(e){return '';}})()"
+            ) { rawBody ->
+                val bodySnippet = rawBody?.trim()?.let {
+                    if (it.startsWith("\"") && it.endsWith("\"")) {
+                        runCatching { JSONObject("{\"v\":$it}").getString("v") }.getOrDefault("")
+                    } else it
+                }.orEmpty()
 
-            if (hasErrorKeywords && hasLoginInput && hasSubmittedCode) {
-                portalErrorDetected = true
-                isOnBalancePage = false
-                statusBannerText = extractedError.ifBlank {
-                    "لم يتم قبول الكود — تأكد من الرقم أو امسح كرتاً آخر"
-                }
-                return@evaluateJavascript
-            }
+                val hasLoginInput = json.optBoolean("hasLoginInput", true)
+                val hasLogoutButton = json.optBoolean("hasLogoutButton", false)
+                val hasBalanceKeywords = json.optBoolean("hasBalanceKeywords", false)
+                val hasErrorKeywords = json.optBoolean("hasErrorKeywords", false)
+                val extractedError = json.optString("errorMessage", "").trim()
+                val alertMsg = json.optString("alertMessage", "").trim()
+                val balanceText = WifiPortalHelper.formatExtractedBalance(
+                    json.optString("remainingBalanceRaw", "").trim()
+                )
+                val timeLeftText = WifiPortalHelper.formatExtractedTimeLeft(
+                    json.optString("remainingTimeRaw", "").trim()
+                )
+                val pageUrl = json.optString("url", currentUrl)
+                val knownStatusUrl = WifiPortalHelper.isBalanceOrStatusUrl(pageUrl)
 
-            val urlLooksLikeStatus = WifiPortalHelper.isBalanceOrStatusUrl(pageUrl)
-            val transitionedAwayFromLogin = hasSubmittedCode && !hasLoginInput && !hasErrorKeywords &&
-                (hasBalanceKeywords || urlLooksLikeStatus ||
-                    (!initialLoginUrl.isNullOrBlank() && !pageUrl.equals(initialLoginUrl, ignoreCase = true)))
+                val verificationInput = PortalSaveVerificationInput(
+                    wasActuallySubmitted = hasSubmittedCode,
+                    pageUrl = pageUrl,
+                    hasLoginInput = hasLoginInput,
+                    bodyText = bodySnippet,
+                    hasErrorKeywords = hasErrorKeywords,
+                    errorMessage = extractedError,
+                    alertMessage = alertMsg,
+                    hasLogoutControl = hasLogoutButton,
+                    hasBalanceKeywords = hasBalanceKeywords,
+                    balanceText = balanceText,
+                    timeLeftText = timeLeftText,
+                    isKnownSuccessUrl = knownStatusUrl,
+                    hasVerifiedInternetAccess = false
+                )
+                val decision = LastCardByProviderStore.evaluatePortalLoginSuccessForSave(verificationInput)
 
-            if (urlLooksLikeStatus || transitionedAwayFromLogin) {
-                isOnBalancePage = true
-                portalErrorDetected = false
-                statusBannerText = null
-                val confirmedCode = submittedCardCode?.trim()
-                if (hasSubmittedCode && !confirmedCode.isNullOrBlank() && !savedSuccessForCurrentSubmission) {
-                    savedSuccessForCurrentSubmission = true
-                    val saveOutcome = PortalBrowserActivity.saveVerifiedSubmissionLastCard(
-                        context = context.applicationContext,
-                        wasActuallySubmitted = hasSubmittedCode,
-                        isConfirmedStatusPage = true,
-                        hasPortalError = false,
-                        submittedCardCode = confirmedCode,
-                        submittedNetworkName = submittedNetworkName,
-                        submittedProviderKey = submittedProviderKey,
-                        submittedIdentitySource = submittedIdentitySource,
-                        fallbackNetworkName = networkName
+                if (decision.rejectedReason == LastCardSaveRejectedReason.PORTAL_ERROR_DETECTED && hasSubmittedCode) {
+                    portalErrorDetected = true
+                    isOnBalancePage = false
+                    statusBannerText = extractedError.ifBlank { alertMsg }.ifBlank {
+                        "لم يتم قبول الكود — تأكد من الرقم أو امسح كرتاً آخر"
+                    }
+                    LastCardDiagnosticStore.getInstance(context.applicationContext).recordSaveRejected(
+                        ssid = submittedNetworkName,
+                        providerKey = submittedProviderKey,
+                        identitySource = submittedIdentitySource,
+                        storedKey = submittedProviderKey.takeIf { it.isNotBlank() }
+                            ?.let { LastCardByProviderStore.codeKey(it) }.orEmpty(),
+                        maskedCode = LastCardByProviderStore.maskCardCode(submittedCardCode.orEmpty()),
+                        rejectedReason = LastCardSaveRejectedReason.PORTAL_ERROR_DETECTED,
+                        portalHostEvidence = NetworkIdentityNormalizer.extractPortalHostForEvidence(pageUrl),
+                        reason = statusBannerText.orEmpty()
                     )
-                    val confirmedSsid = saveOutcome?.ssid?.ifBlank { submittedNetworkName }
-                        ?: submittedNetworkName
-                    CardDispatchCoordinator.markPortalLoginSuccess(
-                        context = context.applicationContext,
-                        code = confirmedCode,
-                        confirmedNetworkName = confirmedSsid
+                    return@evaluateJavascript
+                }
+
+                // Only genuine post-login status/balance evidence (never a mere /index.html URL shift)
+                val confirmedStatusUi = decision.shouldSave ||
+                    (knownStatusUrl && !hasLoginInput && !hasErrorKeywords &&
+                        decision.rejectedReason != LastCardSaveRejectedReason.LOGIN_INPUT_STILL_VISIBLE)
+
+                if (confirmedStatusUi) {
+                    isOnBalancePage = true
+                    portalErrorDetected = false
+                    statusBannerText = null
+                    val confirmedCode = submittedCardCode?.trim()
+                    if (hasSubmittedCode && !confirmedCode.isNullOrBlank() && !savedSuccessForCurrentSubmission) {
+                        savedSuccessForCurrentSubmission = true
+                        val saveOutcome = PortalBrowserActivity.saveVerifiedSubmissionLastCard(
+                            context = context.applicationContext,
+                            wasActuallySubmitted = hasSubmittedCode,
+                            isConfirmedStatusPage = decision.shouldSave,
+                            hasPortalError = false,
+                            submittedCardCode = confirmedCode,
+                            submittedNetworkName = submittedNetworkName,
+                            submittedProviderKey = submittedProviderKey,
+                            submittedIdentitySource = submittedIdentitySource,
+                            fallbackNetworkName = networkName,
+                            pageUrl = pageUrl,
+                            attemptId = "browser_$submissionAttemptSeq",
+                            successEvidence = decision.evidence,
+                            explicitVerificationInput = verificationInput
+                        )
+                        val confirmedSsid = saveOutcome?.ssid?.ifBlank { submittedNetworkName }
+                            ?: submittedNetworkName
+                        if (saveOutcome?.saved == true) {
+                            CardDispatchCoordinator.markPortalLoginSuccess(
+                                context = context.applicationContext,
+                                code = confirmedCode,
+                                confirmedNetworkName = confirmedSsid
+                            )
+                        }
+                    }
+                    // Stop floating bubble once connected to balance/status page
+                    context.stopService(Intent(context, OverlayBubbleService::class.java))
+                } else if (hasSubmittedCode && decision.rejectedReason != LastCardSaveRejectedReason.NONE) {
+                    LastCardDiagnosticStore.getInstance(context.applicationContext).recordSaveRejected(
+                        ssid = submittedNetworkName,
+                        providerKey = submittedProviderKey,
+                        identitySource = submittedIdentitySource,
+                        storedKey = submittedProviderKey.takeIf { it.isNotBlank() }
+                            ?.let { LastCardByProviderStore.codeKey(it) }.orEmpty(),
+                        maskedCode = LastCardByProviderStore.maskCardCode(submittedCardCode.orEmpty()),
+                        rejectedReason = decision.rejectedReason,
+                        portalHostEvidence = NetworkIdentityNormalizer.extractPortalHostForEvidence(pageUrl),
+                        reason = decision.reasonMessage.ifBlank { decision.rejectedReason.name }
                     )
                 }
-                // Stop floating bubble once connected to balance/status page
-                context.stopService(Intent(context, OverlayBubbleService::class.java))
             }
         }
     }
@@ -423,11 +542,13 @@ private fun PortalBrowserScreen(
                 savedSuccessForCurrentSubmission = false
                 portalErrorDetected = false
                 if (submitted) {
+                    submissionAttemptSeq++
                     val identity = LastCardByProviderStore.resolveLastCardIdentity(
                         context = context.applicationContext,
                         networkName,
                         allowDetectedCoordinatorFallback = true,
-                        allowAttemptCandidatesWhenDisconnected = true
+                        allowAttemptCandidatesWhenDisconnected = true,
+                        portalUrlHint = currentUrl
                     )
                     submittedCardCode = code
                     submittedNetworkName = identity.ssid
