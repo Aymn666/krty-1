@@ -87,6 +87,7 @@ internal object SilentLoginAttemptShadowBridge {
         fixedSsid: String = "",
         fixedProviderKey: String = "",
         portalUrlOrHost: String? = null,
+        mode: LoginMode = LoginMode.SILENT,
         fallbackDiagnosticStore: SilentLoginShadowDiagnosticStore? = null,
         timeProvider: () -> Long = { System.currentTimeMillis() },
         logger: (String) -> Unit = ::debugLog
@@ -108,6 +109,7 @@ internal object SilentLoginAttemptShadowBridge {
             fixedSsid = fixedSsid,
             fixedProviderKey = fixedProviderKey,
             portalUrlOrHost = portalUrlOrHost,
+            mode = mode,
             timeProvider = timeProvider,
             logger = logger
         )
@@ -120,6 +122,7 @@ internal object SilentLoginAttemptShadowBridge {
         fixedSsid: String = "",
         fixedProviderKey: String = "",
         portalUrlOrHost: String? = null,
+        mode: LoginMode = LoginMode.SILENT,
         timeProvider: () -> Long = { System.currentTimeMillis() },
         logger: (String) -> Unit = ::debugLog
     ): ShadowAttemptHandle {
@@ -130,6 +133,7 @@ internal object SilentLoginAttemptShadowBridge {
                     SilentLoginShadowEvent(
                         timestamp = timeProvider(),
                         eventType = SilentLoginShadowEventType.SHADOW_SKIPPED,
+                        loginMode = mode.name,
                         reason = "blank_card_code"
                     )
                 )
@@ -154,7 +158,7 @@ internal object SilentLoginAttemptShadowBridge {
                 val result = deps.manager.startAttempt(
                     session = session,
                     cardCode = cleanCode,
-                    mode = LoginMode.SILENT,
+                    mode = mode,
                     portalHost = safeHost,
                     policy = ActiveAttemptPolicy.REJECT_NEW
                 )
@@ -190,7 +194,7 @@ internal object SilentLoginAttemptShadowBridge {
                             shortSessionId = SilentLoginShadowDiagnosticStore.shortenId(session.sessionId),
                             ssid = session.ssid,
                             providerKey = session.providerKey,
-                            loginMode = LoginMode.SILENT.name,
+                            loginMode = mode.name,
                             state = deps.manager.currentAttempt.value?.state?.name ?: LoginAttemptState.IDLE.name,
                             portalHost = safeHost.orEmpty(),
                             maskedCardCode = CardCodeRedactor.mask(cleanCode),
@@ -624,6 +628,63 @@ internal object SilentLoginAttemptShadowBridge {
         }
     }
 
+    fun onPreviewAttemptSubmitted(
+        context: Context?,
+        previewAttemptSeq: Long,
+        cardCode: String,
+        fixedSsid: String = "",
+        fixedProviderKey: String = "",
+        portalUrlOrHost: String? = null,
+        timeProvider: () -> Long = { System.currentTimeMillis() },
+        logger: (String) -> Unit = ::debugLog
+    ): ShadowAttemptHandle {
+        val deps = resolveDependenciesOrNull(context, timeProvider = timeProvider, logger = logger)
+            ?: return ShadowAttemptHandle(
+                serviceAttemptSeq = previewAttemptSeq,
+                shadowAttemptId = null,
+                skippedReason = "unexpected_context"
+            )
+        return onPreviewAttemptSubmittedWithDeps(
+            deps = deps,
+            previewAttemptSeq = previewAttemptSeq,
+            cardCode = cardCode,
+            fixedSsid = fixedSsid,
+            fixedProviderKey = fixedProviderKey,
+            portalUrlOrHost = portalUrlOrHost,
+            timeProvider = timeProvider,
+            logger = logger
+        )
+    }
+
+    fun onPreviewAttemptSubmittedWithDeps(
+        deps: ShadowDependencies,
+        previewAttemptSeq: Long,
+        cardCode: String,
+        fixedSsid: String = "",
+        fixedProviderKey: String = "",
+        portalUrlOrHost: String? = null,
+        timeProvider: () -> Long = { System.currentTimeMillis() },
+        logger: (String) -> Unit = ::debugLog
+    ): ShadowAttemptHandle {
+        val handle = onAttemptStartedWithDeps(
+            deps = deps,
+            serviceAttemptSeq = previewAttemptSeq,
+            cardCode = cardCode,
+            fixedSsid = fixedSsid,
+            fixedProviderKey = fixedProviderKey,
+            portalUrlOrHost = portalUrlOrHost,
+            mode = LoginMode.PREVIEW,
+            timeProvider = timeProvider,
+            logger = logger
+        )
+        if (handle.shadowAttemptId != null && !handle.rejectedByPolicy) {
+            onLoadingPortalWithDeps(deps, handle, previewAttemptSeq, portalUrlOrHost, timeProvider, logger)
+            onFormDetectedAndFilledWithDeps(deps, handle, previewAttemptSeq, true, true, portalUrlOrHost, timeProvider, logger)
+            onSubmittingWithDeps(deps, handle, previewAttemptSeq, portalUrlOrHost, timeProvider, logger)
+        }
+        return handle
+    }
+
     fun onAlreadyAuthenticatedObserved(
         context: Context?,
         handle: ShadowAttemptHandle?,
@@ -635,6 +696,7 @@ internal object SilentLoginAttemptShadowBridge {
         hasStatusPage: Boolean = false,
         hasLogoutControl: Boolean = false,
         hasBalanceData: Boolean = false,
+        isValidatedWifiSession: Boolean = false,
         internetCheckPassed: Boolean? = null,
         cardCodeToRedact: String = "",
         timeProvider: () -> Long = { System.currentTimeMillis() },
@@ -652,6 +714,7 @@ internal object SilentLoginAttemptShadowBridge {
             hasStatusPage = hasStatusPage,
             hasLogoutControl = hasLogoutControl,
             hasBalanceData = hasBalanceData,
+            isValidatedWifiSession = isValidatedWifiSession,
             internetCheckPassed = internetCheckPassed,
             cardCodeToRedact = cardCodeToRedact,
             timeProvider = timeProvider,
@@ -670,6 +733,7 @@ internal object SilentLoginAttemptShadowBridge {
         hasStatusPage: Boolean = false,
         hasLogoutControl: Boolean = false,
         hasBalanceData: Boolean = false,
+        isValidatedWifiSession: Boolean = false,
         internetCheckPassed: Boolean? = null,
         cardCodeToRedact: String = "",
         timeProvider: () -> Long = { System.currentTimeMillis() },
@@ -689,6 +753,7 @@ internal object SilentLoginAttemptShadowBridge {
                 hasStatusPage = hasStatusPage,
                 hasLogoutControl = hasLogoutControl,
                 hasBalanceData = hasBalanceData || balanceText.isNotBlank() || timeLeftText.isNotBlank(),
+                isValidatedWifiSession = isValidatedWifiSession,
                 internetCheckPassed = internetCheckPassed
             )
             if (evidences.isEmpty()) {
@@ -785,6 +850,7 @@ internal object SilentLoginAttemptShadowBridge {
         hasStatusPage: Boolean = false,
         hasLogoutControl: Boolean = false,
         hasBalanceData: Boolean = false,
+        isValidatedWifiSession: Boolean = false,
         internetCheckPassed: Boolean? = null,
         unsubmittedCardCode: String = "",
         timeProvider: () -> Long = { System.currentTimeMillis() },
@@ -802,6 +868,7 @@ internal object SilentLoginAttemptShadowBridge {
             hasStatusPage = hasStatusPage,
             hasLogoutControl = hasLogoutControl,
             hasBalanceData = hasBalanceData,
+            isValidatedWifiSession = isValidatedWifiSession,
             internetCheckPassed = internetCheckPassed,
             unsubmittedCardCode = unsubmittedCardCode,
             timeProvider = timeProvider,
@@ -820,6 +887,7 @@ internal object SilentLoginAttemptShadowBridge {
         hasStatusPage: Boolean = false,
         hasLogoutControl: Boolean = false,
         hasBalanceData: Boolean = false,
+        isValidatedWifiSession: Boolean = false,
         internetCheckPassed: Boolean? = null,
         unsubmittedCardCode: String = "",
         timeProvider: () -> Long = { System.currentTimeMillis() },
@@ -830,6 +898,7 @@ internal object SilentLoginAttemptShadowBridge {
                 hasStatusPage = hasStatusPage,
                 hasLogoutControl = hasLogoutControl,
                 hasBalanceData = hasBalanceData || balanceText.isNotBlank() || timeLeftText.isNotBlank(),
+                isValidatedWifiSession = isValidatedWifiSession,
                 internetCheckPassed = internetCheckPassed
             )
             if (evidences.isEmpty()) return@runCatching null
@@ -937,12 +1006,16 @@ internal object SilentLoginAttemptShadowBridge {
         hasStatusPage: Boolean,
         hasLogoutControl: Boolean,
         hasBalanceData: Boolean,
+        isValidatedWifiSession: Boolean = false,
         internetCheckPassed: Boolean?
     ): Set<LoginVerificationEvidence> = buildSet {
         if (hasStatusPage) add(LoginVerificationEvidence.ALREADY_AUTHENTICATED_STATUS_PAGE)
         if (hasLogoutControl) add(LoginVerificationEvidence.ALREADY_AUTHENTICATED_LOGOUT_CONTROL)
         if (hasBalanceData) add(LoginVerificationEvidence.ALREADY_AUTHENTICATED_BALANCE_FOUND)
-        if (internetCheckPassed == true) add(LoginVerificationEvidence.ALREADY_AUTHENTICATED_INTERNET_ACCESS)
+        if (isValidatedWifiSession) add(LoginVerificationEvidence.ALREADY_AUTHENTICATED_NETWORK_VALIDATED)
+        if (internetCheckPassed == true && isNotEmpty()) {
+            add(LoginVerificationEvidence.ALREADY_AUTHENTICATED_INTERNET_ACCESS)
+        }
     }
 
     fun onFailureObserved(

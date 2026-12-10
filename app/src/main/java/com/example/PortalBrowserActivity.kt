@@ -318,26 +318,19 @@ class PortalBrowserActivity : ComponentActivity() {
             wasCodeSubmitted: Boolean,
             inspectorJson: JSONObject?,
             bodySnippet: String = "",
-            hasInternetCheckPassed: Boolean = false
+            hasInternetCheckPassed: Boolean = false,
+            isValidatedWifiSameNetwork: Boolean = false
         ): PreviewBalanceExtractionResult {
             val knownStatusUrl = WifiPortalHelper.isBalanceOrStatusUrl(pageUrl)
-            if (inspectorJson == null) {
-                val alreadyAuthWithoutDom = !wasCodeSubmitted && (knownStatusUrl || hasInternetCheckPassed)
-                val evidences = buildSet {
-                    if (alreadyAuthWithoutDom && knownStatusUrl) {
-                        add(LoginVerificationEvidence.ALREADY_AUTHENTICATED_STATUS_PAGE)
-                    }
-                    if (alreadyAuthWithoutDom && hasInternetCheckPassed) {
-                        add(LoginVerificationEvidence.ALREADY_AUTHENTICATED_INTERNET_ACCESS)
-                    }
-                }
+            if (inspectorJson == null || inspectorJson.optBoolean("jsError", false)) {
+                val confirmedPostSubmitUrl = wasCodeSubmitted && knownStatusUrl
                 return PreviewBalanceExtractionResult(
-                    isConfirmedLoginSuccess = (knownStatusUrl && wasCodeSubmitted) || alreadyAuthWithoutDom,
+                    isConfirmedLoginSuccess = confirmedPostSubmitUrl,
                     hasBalanceData = false,
                     failureReason = SilentLoginShadowDiagnosticStore.REASON_BALANCE_TIMEOUT_OR_PARSE_FAILURE,
-                    alreadyAuthenticated = alreadyAuthWithoutDom,
-                    evidences = evidences,
-                    hasStatusPage = alreadyAuthWithoutDom && knownStatusUrl,
+                    alreadyAuthenticated = false,
+                    evidences = emptySet(),
+                    hasStatusPage = confirmedPostSubmitUrl,
                     hasLogoutControl = false,
                     internetCheckPassed = if (hasInternetCheckPassed) true else null
                 )
@@ -345,6 +338,12 @@ class PortalBrowserActivity : ComponentActivity() {
 
             val hasLoginInput = inspectorJson.optBoolean("hasLoginInput", true)
             val hasLogoutButton = inspectorJson.optBoolean("hasLogoutButton", false)
+            val hasLoginButton = inspectorJson.optBoolean("hasLoginButton", false)
+            val hasLoginPrompt = inspectorJson.optBoolean("hasLoginPrompt", false)
+            val hasVisibleLoginForm = inspectorJson.optBoolean("hasVisibleLoginForm", false) ||
+                hasLoginInput ||
+                hasLoginButton ||
+                (!hasLogoutButton && hasLoginPrompt)
             val hasBalanceKeywords = inspectorJson.optBoolean("hasBalanceKeywords", false)
             val hasErrorKeywords = inspectorJson.optBoolean("hasErrorKeywords", false)
             val extractedError = inspectorJson.optString("errorMessage", "").trim()
@@ -360,7 +359,7 @@ class PortalBrowserActivity : ComponentActivity() {
             val lastCardInput = PortalSaveVerificationInput(
                 wasActuallySubmitted = wasCodeSubmitted,
                 pageUrl = pageUrl,
-                hasLoginInput = hasLoginInput,
+                hasLoginInput = hasVisibleLoginForm,
                 bodyText = bodySnippet,
                 hasErrorKeywords = hasErrorKeywords,
                 errorMessage = extractedError,
@@ -380,7 +379,8 @@ class PortalBrowserActivity : ComponentActivity() {
                     snap = inspectorJson,
                     bodySnippet = bodySnippet,
                     fallbackPageUrl = pageUrl,
-                    realInternetConfirmed = if (hasInternetCheckPassed) true else null
+                    realInternetConfirmed = if (hasInternetCheckPassed) true else null,
+                    isValidatedWifiSameNetwork = isValidatedWifiSameNetwork
                 )
                 if (alreadyAuthCheck.isAlreadyAuthenticated) {
                     val hasUsableBalance = alreadyAuthCheck.balanceText.isNotBlank() ||
@@ -400,6 +400,17 @@ class PortalBrowserActivity : ComponentActivity() {
                         internetCheckPassed = alreadyAuthCheck.internetCheckPassed
                     )
                 }
+                return PreviewBalanceExtractionResult(
+                    isConfirmedLoginSuccess = false,
+                    hasBalanceData = false,
+                    failureReason = SilentLoginShadowDiagnosticStore.REASON_PAGE_LACKS_BALANCE_FIELDS,
+                    lastCardDecision = lastCardDecision,
+                    alreadyAuthenticated = false,
+                    evidences = emptySet(),
+                    hasStatusPage = alreadyAuthCheck.hasStatusPage,
+                    hasLogoutControl = alreadyAuthCheck.hasLogoutControl,
+                    internetCheckPassed = alreadyAuthCheck.internetCheckPassed
+                )
             }
 
             val confirmedDecision = LastCardByProviderStore.evaluatePortalLoginSuccessForSave(
@@ -409,7 +420,7 @@ class PortalBrowserActivity : ComponentActivity() {
                 pageUrl.isNotBlank() &&
                 !pageUrl.equals(initialLoginUrl, ignoreCase = true) &&
                 !pageUrl.lowercase(Locale.ROOT).contains("/login") &&
-                !hasLoginInput &&
+                !hasVisibleLoginForm &&
                 !hasErrorKeywords
 
             val isConfirmedSuccess = confirmedDecision.shouldSave &&
@@ -497,8 +508,7 @@ class PortalBrowserActivity : ComponentActivity() {
                 balanceText = extractionResult.balanceText,
                 timeLeftText = extractionResult.timeLeftText,
                 loginMode = LoginMode.PREVIEW.name,
-                attemptId = attemptIdOverride?.takeIf { it.isNotBlank() }
-                    ?: if (attemptSeq > 0) "preview_$attemptSeq" else "preview",
+                attemptId = attemptIdOverride?.takeIf { it.isNotBlank() } ?: "-",
                 sessionId = identity.sessionId.ifBlank { "-" },
                 ssid = safeSsid,
                 providerKey = safeProvider,
@@ -595,6 +605,7 @@ class PortalBrowserActivity : ComponentActivity() {
                 hasStatusPage = extractionResult.hasStatusPage,
                 hasLogoutControl = extractionResult.hasLogoutControl,
                 hasBalanceData = extractionResult.hasBalanceData,
+                isValidatedWifiSession = LoginVerificationEvidence.ALREADY_AUTHENTICATED_NETWORK_VALIDATED in extractionResult.evidences,
                 internetCheckPassed = extractionResult.internetCheckPassed,
                 unsubmittedCardCode = cleanUnsubmittedCode
             )
@@ -759,6 +770,8 @@ private fun PortalBrowserScreen(
     var balancePromptDismissed by remember { mutableStateOf(false) }
     var portalErrorDetected by remember { mutableStateOf(false) }
     var statusBannerText by remember { mutableStateOf<String?>(null) }
+    var previewShadowHandle by remember { mutableStateOf<SilentLoginAttemptShadowBridge.ShadowAttemptHandle?>(null) }
+    var reportedPreviewTerminalSeq by remember { mutableIntStateOf(0) }
 
     var hasCameraPermission by remember {
         mutableStateOf(PermissionHelper.isCameraGranted(context))
@@ -799,6 +812,21 @@ private fun PortalBrowserScreen(
         }
     }
 
+    DisposableEffect(Unit) {
+        onDispose {
+            val activeHandle = previewShadowHandle
+            val activeSeq = submissionAttemptSeq
+            if (activeHandle != null && reportedPreviewTerminalSeq != activeSeq) {
+                SilentLoginAttemptShadowBridge.onCancelledObserved(
+                    context = context.applicationContext,
+                    handle = activeHandle,
+                    currentServiceAttemptSeq = activeSeq.toLong(),
+                    cancelReason = "preview_closed"
+                )
+            }
+        }
+    }
+
     fun evaluatePortalState(view: WebView?, isFinalBalanceRetry: Boolean = false) {
         val wv = view ?: return
         val liveUrl = wv.url?.takeIf { it.isNotBlank() } ?: currentUrl
@@ -814,12 +842,12 @@ private fun PortalBrowserScreen(
             }
 
             val json = cleaned?.let { runCatching { JSONObject(it) }.getOrNull() }
-            if (json == null) {
+            if (json == null || json.optBoolean("jsError", false)) {
                 val timeoutResult = PortalBrowserActivity.evaluatePreviewPortalObservation(
                     pageUrl = liveUrl,
                     initialLoginUrl = initialLoginUrl,
                     wasCodeSubmitted = hasSubmittedCode,
-                    inspectorJson = null
+                    inspectorJson = json
                 )
                 if (timeoutResult.isConfirmedLoginSuccess &&
                     !hasRecordedBalanceForSubmission &&
@@ -827,6 +855,28 @@ private fun PortalBrowserScreen(
                 ) {
                     lastRecordedUnavailableSignature = "${submissionAttemptSeq}_timeout"
                     statusBannerText = statusBannerText ?: "تم تسجيل الدخول — تعذر قراءة الرصيد"
+                    val activePreviewSeq = submissionAttemptSeq
+                    val activeShadowHandle = previewShadowHandle
+                    val activeCodeForShadow = submittedCardCode ?: lastSubmittedCode.orEmpty()
+                    if (hasSubmittedCode && activeShadowHandle != null && reportedPreviewTerminalSeq != activePreviewSeq) {
+                        reportedPreviewTerminalSeq = activePreviewSeq
+                        SilentLoginAttemptShadowBridge.onVerifying(
+                            context = context.applicationContext,
+                            handle = activeShadowHandle,
+                            currentServiceAttemptSeq = activePreviewSeq.toLong(),
+                            movedAwayFromLogin = !initialLoginUrl.isNullOrBlank() &&
+                                !liveUrl.equals(initialLoginUrl, ignoreCase = true),
+                            portalUrlOrHost = liveUrl
+                        )
+                        SilentLoginAttemptShadowBridge.onSuccessObserved(
+                            context = context.applicationContext,
+                            handle = activeShadowHandle,
+                            currentServiceAttemptSeq = activePreviewSeq.toLong(),
+                            portalUrlOrHost = liveUrl,
+                            isKnownSuccessUrl = WifiPortalHelper.isBalanceOrStatusUrl(liveUrl),
+                            cardCodeToRedact = activeCodeForShadow
+                        )
+                    }
                     coroutineScope.launch {
                         PortalBrowserActivity.handlePreviewConfirmedSuccessAndBalance(
                             context = context.applicationContext,
@@ -835,7 +885,8 @@ private fun PortalBrowserScreen(
                             cardCode = submittedCardCode ?: lastSubmittedCode,
                             networkName = submittedNetworkName.ifBlank { networkName },
                             providerKey = submittedProviderKey,
-                            attemptSeq = submissionAttemptSeq
+                            attemptSeq = activePreviewSeq,
+                            attemptIdOverride = activeShadowHandle?.shadowAttemptId
                         )
                     }
                 }
@@ -854,17 +905,27 @@ private fun PortalBrowserScreen(
                 val extractedError = json.optString("errorMessage", "").trim()
                 val alertMsg = json.optString("alertMessage", "").trim()
                 val pageUrl = json.optString("url", liveUrl)
+                val currentNetSession = KartiApplication.fromOrNull(context.applicationContext)
+                    ?.networkSessionRepository
+                    ?.currentSession
+                    ?.value
+                val isValidatedSameWifi = currentNetSession != null &&
+                    currentNetSession.isWifiConnected &&
+                    currentNetSession.networkHandle >= 0L &&
+                    currentNetSession.isValidated &&
+                    !currentNetSession.isCaptive
                 val observation = PortalBrowserActivity.evaluatePreviewPortalObservation(
                     pageUrl = pageUrl,
                     initialLoginUrl = initialLoginUrl,
                     wasCodeSubmitted = hasSubmittedCode,
                     inspectorJson = json,
-                    bodySnippet = bodySnippet
+                    bodySnippet = bodySnippet,
+                    isValidatedWifiSameNetwork = isValidatedSameWifi
                 )
                 val decision = observation.lastCardDecision
 
                 // If user logged out and portal now presents a login form, clear already-authenticated mode
-                if (!hasSubmittedCode && json.optBoolean("hasLoginInput", false)) {
+                if (!hasSubmittedCode && (json.optBoolean("hasLoginInput", false) || json.optBoolean("hasVisibleLoginForm", false) || json.optBoolean("hasLoginButton", false))) {
                     isAlreadyAuthenticatedSession = false
                     isOnBalancePage = false
                     lastRecordedAlreadyAuthSignature = ""
@@ -876,6 +937,19 @@ private fun PortalBrowserScreen(
                     isAlreadyAuthenticatedSession = false
                     statusBannerText = extractedError.ifBlank { alertMsg }.ifBlank {
                         "لم يتم قبول الكود — تأكد من الرقم أو امسح كرتاً آخر"
+                    }
+                    val activePreviewSeq = submissionAttemptSeq
+                    val activeShadowHandle = previewShadowHandle
+                    if (activeShadowHandle != null && reportedPreviewTerminalSeq != activePreviewSeq) {
+                        reportedPreviewTerminalSeq = activePreviewSeq
+                        SilentLoginAttemptShadowBridge.onFailureObserved(
+                            context = context.applicationContext,
+                            handle = activeShadowHandle,
+                            currentServiceAttemptSeq = activePreviewSeq.toLong(),
+                            rawPortalMessage = statusBannerText.orEmpty(),
+                            portalUrlOrHost = pageUrl,
+                            cardCodeToRedact = submittedCardCode.orEmpty()
+                        )
                     }
                     LastCardDiagnosticStore.getInstance(context.applicationContext).recordSaveRejected(
                         ssid = submittedNetworkName,
@@ -925,6 +999,37 @@ private fun PortalBrowserScreen(
 
                     isAlreadyAuthenticatedSession = false
                     val confirmedCode = submittedCardCode?.trim()
+                    val activePreviewSeq = submissionAttemptSeq
+                    val activeShadowHandle = previewShadowHandle
+                    if (hasSubmittedCode && activeShadowHandle != null && reportedPreviewTerminalSeq != activePreviewSeq) {
+                        reportedPreviewTerminalSeq = activePreviewSeq
+                        SilentLoginAttemptShadowBridge.onVerifying(
+                            context = context.applicationContext,
+                            handle = activeShadowHandle,
+                            currentServiceAttemptSeq = activePreviewSeq.toLong(),
+                            movedAwayFromLogin = !initialLoginUrl.isNullOrBlank() &&
+                                !pageUrl.equals(initialLoginUrl, ignoreCase = true),
+                            portalUrlOrHost = pageUrl
+                        )
+                        SilentLoginAttemptShadowBridge.onSuccessObserved(
+                            context = context.applicationContext,
+                            handle = activeShadowHandle,
+                            currentServiceAttemptSeq = activePreviewSeq.toLong(),
+                            portalUrlOrHost = pageUrl,
+                            balanceText = observation.balanceText,
+                            timeLeftText = observation.timeLeftText,
+                            statusDetails = observation.statusDetails,
+                            hasStatusPageDom = !json.optBoolean("hasLoginInput", true) &&
+                                !json.optBoolean("hasErrorKeywords", false) &&
+                                (json.optBoolean("hasLogoutButton", false) ||
+                                    json.optBoolean("hasBalanceKeywords", false) ||
+                                    observation.statusDetails.isNotBlank()),
+                            hasLogoutControl = json.optBoolean("hasLogoutButton", false),
+                            hasBalanceData = observation.hasBalanceData,
+                            isKnownSuccessUrl = WifiPortalHelper.isBalanceOrStatusUrl(pageUrl),
+                            cardCodeToRedact = confirmedCode ?: lastSubmittedCode.orEmpty()
+                        )
+                    }
                     if (hasSubmittedCode && !confirmedCode.isNullOrBlank() && !savedSuccessForCurrentSubmission) {
                         savedSuccessForCurrentSubmission = true
                         val verificationInput = PortalSaveVerificationInput(
@@ -953,7 +1058,7 @@ private fun PortalBrowserScreen(
                             submittedIdentitySource = submittedIdentitySource,
                             fallbackNetworkName = networkName,
                             pageUrl = pageUrl,
-                            attemptId = "browser_$submissionAttemptSeq",
+                            attemptId = activeShadowHandle?.shadowAttemptId ?: "browser_$activePreviewSeq",
                             successEvidence = decision.evidence,
                             explicitVerificationInput = verificationInput
                         )
@@ -984,7 +1089,8 @@ private fun PortalBrowserScreen(
                                     cardCode = confirmedCode ?: lastSubmittedCode,
                                     networkName = submittedNetworkName.ifBlank { networkName },
                                     providerKey = submittedProviderKey,
-                                    attemptSeq = submissionAttemptSeq
+                                    attemptSeq = activePreviewSeq,
+                                    attemptIdOverride = activeShadowHandle?.shadowAttemptId
                                 )
                             }
                         }
@@ -997,7 +1103,7 @@ private fun PortalBrowserScreen(
                             }
                         }
                     } else {
-                        val unavailableSig = "${submissionAttemptSeq}_${pageUrl}"
+                        val unavailableSig = "${activePreviewSeq}_${pageUrl}"
                         statusBannerText = statusBannerText ?: "تم تسجيل الدخول — تعذر قراءة الرصيد"
                         if (!hasRecordedBalanceForSubmission && lastRecordedUnavailableSignature != unavailableSig) {
                             lastRecordedUnavailableSignature = unavailableSig
@@ -1009,7 +1115,8 @@ private fun PortalBrowserScreen(
                                     cardCode = confirmedCode ?: lastSubmittedCode,
                                     networkName = submittedNetworkName.ifBlank { networkName },
                                     providerKey = submittedProviderKey,
-                                    attemptSeq = submissionAttemptSeq
+                                    attemptSeq = activePreviewSeq,
+                                    attemptIdOverride = activeShadowHandle?.shadowAttemptId
                                 )
                             }
                         }
@@ -1089,6 +1196,14 @@ private fun PortalBrowserScreen(
                     submittedProviderKey = identity.providerKey
                     submittedIdentitySource = identity.source
                     hasSubmittedCode = true
+                    previewShadowHandle = SilentLoginAttemptShadowBridge.onPreviewAttemptSubmitted(
+                        context = context.applicationContext,
+                        previewAttemptSeq = submissionAttemptSeq.toLong(),
+                        cardCode = code,
+                        fixedSsid = identity.ssid,
+                        fixedProviderKey = identity.providerKey,
+                        portalUrlOrHost = liveUrl
+                    )
                     statusBannerText = "تم إدخال الكود ($code) والضغط على زر الدخول..."
                     coroutineScope.launch {
                         delay(650L)

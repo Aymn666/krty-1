@@ -22,11 +22,32 @@ object WifiPortalHelper {
     const val CAPTIVE_PROBE_URL = "http://connectivitycheck.gstatic.com/generate_204"
     const val DEFAULT_GATEWAY_URL = "http://10.0.0.1"
 
-    fun findWifiNetwork(context: Context): Network? {
+    data class WifiInternetCheckResult(
+        val probePassed: Boolean = false,
+        val isValidatedSameWifi: Boolean = false,
+        val networkHandle: Long = -1L,
+        val matchedExpectedHandle: Boolean = false
+    )
+
+    fun findWifiNetwork(
+        context: Context,
+        expectedNetworkHandle: Long = -1L
+    ): Network? {
         val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
             ?: return null
         @Suppress("DEPRECATION")
         val allNetworks = cm.allNetworks
+        if (expectedNetworkHandle >= 0L) {
+            for (network in allNetworks) {
+                if (network.networkHandle != expectedNetworkHandle) continue
+                val caps = cm.getNetworkCapabilities(network) ?: continue
+                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
+                    return network
+                }
+            }
+            return null
+        }
+
         var fallbackWifi: Network? = null
         for (network in allNetworks) {
             val caps = cm.getNetworkCapabilities(network) ?: continue
@@ -489,9 +510,10 @@ object WifiPortalHelper {
                     function isVisible(el) {
                         if (!el) return false;
                         try {
-                            if (el.closest && el.closest('marquee')) return false;
+                            if (el.hasAttribute && el.hasAttribute('hidden')) return false;
+                            if (el.closest && el.closest('marquee, [hidden]')) return false;
                             var style = window.getComputedStyle(el);
-                            if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
+                            if (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse' || style.opacity === '0') return false;
                             var rect = el.getBoundingClientRect();
                             return rect.width > 0 && rect.height > 0;
                         } catch (e) {
@@ -531,18 +553,69 @@ object WifiPortalHelper {
                         'تسجيل الخروج', 'تسجيل خروج', 'خروج', 'قطع الاتصال', 'إنهاء الجلسة', 'انهاء الجلسة',
                         'logout', 'log out', 'logoff', 'sign out', 'disconnect'
                     ];
+                    var loginButtonKeywords = [
+                        'تسجيل الدخول', 'دخول للإنترنت', 'دخول الإنترنت', 'دخول الانترنت',
+                        'log in', 'login', 'sign in', 'connect', 'submit'
+                    ];
+                    var ignoredLoginBtnWords = [
+                        'الأسعار', 'الاسعار', 'أماكن البيع', 'اماكن البيع', 'معلومات',
+                        'whatsapp', 'واتساب', 'استفسار', 'إلغاء', 'الغاء', 'إغلاق', 'اغلاق'
+                    ];
                     var hasLogoutButton = false;
+                    var hasLoginButton = false;
                     var actionNodes = document.querySelectorAll('a, button, input[type="submit"], input[type="button"], [role="button"]');
                     for (var a = 0; a < actionNodes.length; a++) {
                         var act = actionNodes[a];
-                        if (!isVisible(act)) continue;
+                        if (act.disabled || !isVisible(act)) continue;
                         var actText = ((act.innerText || '') + ' ' + (act.textContent || '') + ' ' + (act.value || '') + ' ' + (act.getAttribute('aria-label') || '')).trim().toLowerCase();
-                        if (!actText) continue;
                         if (logoutWords.some(function(w) { return actText.indexOf(w) !== -1; })) {
                             hasLogoutButton = true;
+                            continue;
+                        }
+                        if (ignoredLoginBtnWords.some(function(w) { return actText.indexOf(w) !== -1; })) {
+                            continue;
+                        }
+                        var actType = (act.type || '').toLowerCase();
+                        var matchesLoginWord = actText && loginButtonKeywords.some(function(w) { return actText.indexOf(w) !== -1; });
+                        if (matchesLoginWord || (actType === 'submit' && (hasLoginInput || !hasLogoutButton))) {
+                            hasLoginButton = true;
+                        }
+                    }
+
+                    var loginPromptWords = [
+                        'أدخل رقم الكرت', 'ادخل رقم الكرت', 'أدخل رمز الدخول', 'ادخل رمز الدخول',
+                        'enter card number', 'enter voucher', 'voucher code'
+                    ];
+                    var hasLoginPrompt = false;
+                    if (!hasLogoutButton) {
+                        var promptNodes = document.querySelectorAll('p, span, label, div, td, th, h1, h2, h3, h4, b, strong');
+                        for (var pn = 0; pn < promptNodes.length; pn++) {
+                            var pNode = promptNodes[pn];
+                            if (!isVisible(pNode)) continue;
+                            var pTxt = (pNode.innerText || '').replace(/\s+/g, ' ').trim().toLowerCase();
+                            if (!pTxt || pTxt.length > 140) continue;
+                            if (loginPromptWords.some(function(w) { return pTxt.indexOf(w) !== -1; })) {
+                                hasLoginPrompt = true;
+                                break;
+                            }
+                        }
+                    }
+
+                    var hasVisibleFormTag = false;
+                    var forms = document.querySelectorAll('form');
+                    for (var fm = 0; fm < forms.length; fm++) {
+                        var formEl = forms[fm];
+                        if (!isVisible(formEl)) continue;
+                        var formMeta = ((formEl.action || '') + ' ' + (formEl.name || '') + ' ' + (formEl.id || '')).toLowerCase();
+                        if (formMeta.indexOf('logout') !== -1 || formMeta.indexOf('status') !== -1) continue;
+                        var formText = (formEl.innerText || '').toLowerCase();
+                        if (logoutWords.some(function(w) { return formText.indexOf(w) !== -1; })) continue;
+                        if (hasLoginInput || formMeta.indexOf('login') !== -1 || hasLoginButton || hasLoginPrompt) {
+                            hasVisibleFormTag = true;
                             break;
                         }
                     }
+                    var hasVisibleLoginForm = hasLoginInput || hasLoginButton || hasLoginPrompt || hasVisibleFormTag;
 
                     var balanceWords = [
                         'الرصيد', 'الوقت المتبقي', 'المتبقي', 'الصلاحية', 'البيانات', 'الحجم المتبقي',
@@ -811,6 +884,9 @@ object WifiPortalHelper {
 
                     return JSON.stringify({
                         hasLoginInput: hasLoginInput,
+                        hasLoginButton: hasLoginButton,
+                        hasLoginPrompt: hasLoginPrompt,
+                        hasVisibleLoginForm: hasVisibleLoginForm,
                         hasLogoutButton: hasLogoutButton,
                         hasBalanceKeywords: hasBalanceKeywords,
                         hasErrorKeywords: hasErrorKeywords,
@@ -819,11 +895,15 @@ object WifiPortalHelper {
                         remainingBalanceRaw: remainingBalanceRaw,
                         remainingTimeRaw: remainingTimeRaw,
                         statusDetails: statusDetails,
-                        url: url
+                        url: url,
+                        jsError: false
                     });
                 } catch (e) {
                     return JSON.stringify({
-                        hasLoginInput: true,
+                        hasLoginInput: false,
+                        hasLoginButton: false,
+                        hasLoginPrompt: false,
+                        hasVisibleLoginForm: false,
                         hasLogoutButton: false,
                         hasBalanceKeywords: false,
                         hasErrorKeywords: false,
@@ -832,7 +912,8 @@ object WifiPortalHelper {
                         remainingBalanceRaw: '',
                         remainingTimeRaw: '',
                         statusDetails: '',
-                        url: ''
+                        url: '',
+                        jsError: true
                     });
                 }
             })();
@@ -948,44 +1029,82 @@ object WifiPortalHelper {
     }
 
     /**
-     * Verifies actual end-to-end internet connectivity over the current Wi-Fi network
-     * using Google's uncached captive probe (expects HTTP 204 without redirect) and OS
-     * network validation capability.
+     * Verifies actual end-to-end internet connectivity strictly over the active session's Wi-Fi
+     * [Network] object (matching [expectedNetworkHandle] when provided) using OS NetworkCapabilities
+     * (`VALIDATED && !CAPTIVE_PORTAL`) and `wifiNetwork.openConnection(probeUrl)`.
+     * Never falls back to default routing (`probeUrl.openConnection()`), preventing false positives
+     * over cellular mobile data. Never calls `bindProcessToNetwork`.
      */
-    suspend fun checkRealInternetAccess(context: Context): Boolean = withContext(Dispatchers.IO) {
+    suspend fun inspectWifiInternetAccess(
+        context: Context,
+        expectedNetworkHandle: Long = -1L,
+        probeExecutor: ((Network, URL) -> Boolean)? = null
+    ): WifiInternetCheckResult = withContext(Dispatchers.IO) {
         val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-        val wifiNetwork = findWifiNetwork(context)
-        if (cm != null && wifiNetwork != null) {
-            val caps = cm.getNetworkCapabilities(wifiNetwork)
-            if (caps != null &&
-                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) &&
-                !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL)
-            ) {
-                return@withContext true
-            }
+            ?: return@withContext WifiInternetCheckResult()
+        val wifiNetwork = findWifiNetwork(context, expectedNetworkHandle = expectedNetworkHandle)
+            ?: return@withContext WifiInternetCheckResult()
+
+        val actualHandle = runCatching { wifiNetwork.networkHandle }.getOrDefault(-1L)
+        if (expectedNetworkHandle >= 0L && actualHandle != expectedNetworkHandle) {
+            return@withContext WifiInternetCheckResult()
         }
 
-        return@withContext runCatching {
-            val probeUrl = URL(CAPTIVE_PROBE_URL)
-            val connection = (if (wifiNetwork != null) {
-                wifiNetwork.openConnection(probeUrl)
-            } else {
-                probeUrl.openConnection()
-            }) as HttpURLConnection
+        val caps = cm.getNetworkCapabilities(wifiNetwork)
+            ?: return@withContext WifiInternetCheckResult()
+        if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
+            return@withContext WifiInternetCheckResult()
+        }
 
-            connection.apply {
-                instanceFollowRedirects = false
-                useCaches = false
-                connectTimeout = 3000
-                readTimeout = 3000
-                requestMethod = "GET"
-            }
-            try {
-                val code = connection.responseCode
-                code == HttpURLConnection.HTTP_NO_CONTENT
-            } finally {
-                connection.disconnect()
+        val isValidatedSameWifi = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) &&
+            !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL)
+
+        if (isValidatedSameWifi && probeExecutor == null) {
+            return@withContext WifiInternetCheckResult(
+                probePassed = true,
+                isValidatedSameWifi = true,
+                networkHandle = actualHandle,
+                matchedExpectedHandle = true
+            )
+        }
+
+        val probePassed = runCatching {
+            val probeUrl = URL(CAPTIVE_PROBE_URL)
+            if (probeExecutor != null) {
+                probeExecutor(wifiNetwork, probeUrl)
+            } else {
+                val connection = wifiNetwork.openConnection(probeUrl) as HttpURLConnection
+                connection.apply {
+                    instanceFollowRedirects = false
+                    useCaches = false
+                    connectTimeout = 3000
+                    readTimeout = 3000
+                    requestMethod = "GET"
+                }
+                try {
+                    connection.responseCode == HttpURLConnection.HTTP_NO_CONTENT
+                } finally {
+                    connection.disconnect()
+                }
             }
         }.getOrDefault(false)
+
+        return@withContext WifiInternetCheckResult(
+            probePassed = probePassed,
+            isValidatedSameWifi = isValidatedSameWifi,
+            networkHandle = actualHandle,
+            matchedExpectedHandle = true
+        )
+    }
+
+    suspend fun checkRealInternetAccess(
+        context: Context,
+        expectedNetworkHandle: Long = -1L
+    ): Boolean {
+        val result = inspectWifiInternetAccess(
+            context = context,
+            expectedNetworkHandle = expectedNetworkHandle
+        )
+        return result.matchedExpectedHandle && (result.isValidatedSameWifi || result.probePassed)
     }
 }

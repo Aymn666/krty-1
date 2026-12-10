@@ -152,6 +152,8 @@ class LastCardDiagnosticStore(
         updateSnapshot { current ->
             val sameActiveProvider = current.bubbleProviderKey == safeProvider || current.bubbleProviderKey.isBlank()
             current.copy(
+                bubbleSsid = if (sameActiveProvider) current.bubbleSsid.ifBlank { safeSsid } else current.bubbleSsid,
+                bubbleProviderKey = if (sameActiveProvider) current.bubbleProviderKey.ifBlank { safeProvider } else current.bubbleProviderKey,
                 lastSavedTimeMs = savedTimeMs,
                 lastSavedSsid = safeSsid,
                 lastSaveResult = LastCardSaveResultStatus.SUCCESS,
@@ -170,7 +172,9 @@ class LastCardDiagnosticStore(
                 hasStoredKey = if (sameActiveProvider) true else current.hasStoredKey,
                 cardFound = if (sameActiveProvider) true else current.cardFound,
                 maskedCardCode = if (sameActiveProvider) safeMasked else current.maskedCardCode,
-                storedKey = if (sameActiveProvider) safeKey else current.storedKey
+                storedKey = if (sameActiveProvider) safeKey else current.storedKey,
+                readSource = if (sameActiveProvider) LastCardReadSource.SHARED_PREFERENCES else current.readSource,
+                buttonDisableReason = if (sameActiveProvider) "مفعّل" else current.buttonDisableReason
             )
         }
         recordEvent(
