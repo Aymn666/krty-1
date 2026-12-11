@@ -183,11 +183,38 @@ class LoginAttemptManager(
         statusDetails: String? = null,
         portalHost: String? = null,
         internetCheckPassed: Boolean? = null
-    ): Boolean = synchronized(lock) {
-        if (evidences.isEmpty()) return false
-        val current = _currentAttempt.value ?: return false
-        if (current.attemptId != attemptId) return false
-        if (!current.state.canTransitionTo(LoginAttemptState.SUCCESS)) return false
+    ): Boolean = completeSuccessResult(
+        attemptId = attemptId,
+        evidences = evidences,
+        balanceText = balanceText,
+        timeLeftText = timeLeftText,
+        statusDetails = statusDetails,
+        portalHost = portalHost,
+        internetCheckPassed = internetCheckPassed
+    ) != null
+
+    fun completeSuccessResult(
+        attemptId: String,
+        evidences: Set<LoginVerificationEvidence>,
+        balanceText: String? = null,
+        timeLeftText: String? = null,
+        statusDetails: String? = null,
+        portalHost: String? = null,
+        internetCheckPassed: Boolean? = null
+    ): LoginAttempt? = synchronized(lock) {
+        if (evidences.isEmpty()) return null
+        // Already-authenticated evidences alone never qualify as LoginResult.Success.
+        if (evidences.all { it.name.startsWith("ALREADY_AUTHENTICATED_") }) return null
+
+        val current = _currentAttempt.value ?: return null
+        if (current.attemptId != attemptId) return null
+        if (!current.state.canTransitionTo(LoginAttemptState.SUCCESS)) return null
+
+        // In official SILENT mode, require at least one strong verification signal
+        // (URL redirect alone is rejected as weak evidence).
+        if (current.mode == LoginMode.SILENT && evidences.none { it in STRONG_SUCCESS_EVIDENCES }) {
+            return null
+        }
 
         val now = timeProvider()
         val resolvedHost = portalHost?.trim()?.takeIf { it.isNotBlank() } ?: current.portalHost
@@ -232,7 +259,7 @@ class LoginAttemptManager(
         )
         _currentAttempt.value = completed
         recordTerminalAttemptLocked(completed)
-        return true
+        return completed
     }
 
     fun completeAlreadyAuthenticated(
@@ -243,11 +270,29 @@ class LoginAttemptManager(
         statusDetails: String? = null,
         portalHost: String? = null,
         internetCheckPassed: Boolean? = null
-    ): Boolean = synchronized(lock) {
-        if (evidences.isEmpty()) return false
-        val current = _currentAttempt.value ?: return false
-        if (current.attemptId != attemptId) return false
-        if (!current.state.canTransitionTo(LoginAttemptState.ALREADY_AUTHENTICATED)) return false
+    ): Boolean = completeAlreadyAuthenticatedResult(
+        attemptId = attemptId,
+        evidences = evidences,
+        balanceText = balanceText,
+        timeLeftText = timeLeftText,
+        statusDetails = statusDetails,
+        portalHost = portalHost,
+        internetCheckPassed = internetCheckPassed
+    ) != null
+
+    fun completeAlreadyAuthenticatedResult(
+        attemptId: String,
+        evidences: Set<LoginVerificationEvidence>,
+        balanceText: String? = null,
+        timeLeftText: String? = null,
+        statusDetails: String? = null,
+        portalHost: String? = null,
+        internetCheckPassed: Boolean? = null
+    ): LoginAttempt? = synchronized(lock) {
+        if (evidences.isEmpty()) return null
+        val current = _currentAttempt.value ?: return null
+        if (current.attemptId != attemptId) return null
+        if (!current.state.canTransitionTo(LoginAttemptState.ALREADY_AUTHENTICATED)) return null
 
         val now = timeProvider()
         val resolvedHost = portalHost?.trim()?.takeIf { it.isNotBlank() } ?: current.portalHost
@@ -294,7 +339,7 @@ class LoginAttemptManager(
         )
         _currentAttempt.value = completed
         recordTerminalAttemptLocked(completed, userMessage = ALREADY_AUTHENTICATED_REASON_AR)
-        return true
+        return completed
     }
 
     fun recordAlreadyAuthenticatedSession(
@@ -403,10 +448,24 @@ class LoginAttemptManager(
         rawPortalMessage: String? = null,
         userMessage: String? = null,
         internetCheckPassed: Boolean? = null
-    ): Boolean = synchronized(lock) {
-        val current = _currentAttempt.value ?: return false
-        if (current.attemptId != attemptId) return false
-        if (!current.state.canTransitionTo(LoginAttemptState.FAILURE)) return false
+    ): Boolean = completeFailureResult(
+        attemptId = attemptId,
+        reason = reason,
+        rawPortalMessage = rawPortalMessage,
+        userMessage = userMessage,
+        internetCheckPassed = internetCheckPassed
+    ) != null
+
+    fun completeFailureResult(
+        attemptId: String,
+        reason: LoginFailureReason = LoginFailureReason.UNKNOWN,
+        rawPortalMessage: String? = null,
+        userMessage: String? = null,
+        internetCheckPassed: Boolean? = null
+    ): LoginAttempt? = synchronized(lock) {
+        val current = _currentAttempt.value ?: return null
+        if (current.attemptId != attemptId) return null
+        if (!current.state.canTransitionTo(LoginAttemptState.FAILURE)) return null
 
         val now = timeProvider()
         val classified = PortalErrorClassifier.classifyFailure(
@@ -435,7 +494,7 @@ class LoginAttemptManager(
         )
         _currentAttempt.value = completed
         recordTerminalAttemptLocked(completed, resolvedMessage)
-        return true
+        return completed
     }
 
     fun cancelAttempt(attemptId: String? = null): Boolean = synchronized(lock) {
@@ -493,5 +552,12 @@ class LoginAttemptManager(
     companion object {
         const val DEFAULT_MAX_HISTORY_SIZE: Int = 25
         const val ALREADY_AUTHENTICATED_REASON_AR: String = "الجلسة مسجلة مسبقاً ولم يتم إرسال الكرت"
+        val STRONG_SUCCESS_EVIDENCES: Set<LoginVerificationEvidence> = setOf(
+            LoginVerificationEvidence.STATUS_PAGE_DOM,
+            LoginVerificationEvidence.LOGOUT_BUTTON_PRESENT,
+            LoginVerificationEvidence.BALANCE_OR_TIME_EXTRACTED,
+            LoginVerificationEvidence.REAL_INTERNET_CONFIRMED,
+            LoginVerificationEvidence.COMBINED_SIGNALS
+        )
     }
 }

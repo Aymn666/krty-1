@@ -63,11 +63,20 @@ class SilentLoginShadowDiagnosticStore(
         finalResultOverride: String? = null,
         isWeakEvidenceSuccess: Boolean = false,
         evidencesOverride: List<String>? = null,
-        reasonOverride: String? = null
+        reasonOverride: String? = null,
+        saveLastCardResultOverride: String? = null,
+        finalSideEffectsExecutedOverride: Boolean? = null
     ) {
         val currentEventsSnapshot: List<SilentLoginShadowEvent>
         val updatedSnapshot: SilentLoginShadowSnapshot
         synchronized(lock) {
+            val prev = _snapshot.value
+            val shortAttempt = shortenId(attempt.attemptId)
+            val isNewAttempt = shortAttempt != "-" && shortAttempt != prev.shortAttemptId
+            val isResetState = attempt.state == com.example.session.LoginAttemptState.PREPARING ||
+                attempt.state == com.example.session.LoginAttemptState.IDLE
+            val isControlled = isControlledMode(attempt.mode.name)
+
             val safeHost = sanitizePortalHost(attempt.portalHost)
             val safeMasked = ensureMaskedCardCode(attempt.maskedCardCode)
             val safeResult = finalResultOverride?.let { sanitizeText(it, secretCardCode = null) }
@@ -79,10 +88,22 @@ class SilentLoginShadowDiagnosticStore(
             val safeReason = reasonOverride?.let { sanitizeText(it, secretCardCode = null) }
                 ?: resolveSnapshotReason(attempt)
 
+            val baseSaveResult = if (isNewAttempt || isResetState) "-" else prev.saveLastCardResult
+            val resolvedSaveResult = saveLastCardResultOverride?.trim()?.takeIf { it.isNotBlank() }
+                ?: when {
+                    attempt.state == com.example.session.LoginAttemptState.ALREADY_AUTHENTICATED ||
+                        attempt.state == com.example.session.LoginAttemptState.FAILURE ||
+                        attempt.state == com.example.session.LoginAttemptState.CANCELLED -> {
+                        if (baseSaveResult == "-") "SKIPPED" else baseSaveResult
+                    }
+                    else -> baseSaveResult
+                }
+
             updatedSnapshot = SilentLoginShadowSnapshot(
-                monitoringMode = "Shadow Mode",
-                controlsLogin = false,
-                shortAttemptId = shortenId(attempt.attemptId),
+                monitoringMode = if (isControlled) "Official Control" else "Shadow Mode",
+                controlsLogin = isControlled,
+                officialResultSource = if (isControlled) "LoginAttemptManager" else "Legacy Preview",
+                shortAttemptId = shortAttempt,
                 shortSessionId = shortenId(attempt.sessionId),
                 ssid = sanitizeSsid(attempt.ssid),
                 providerKey = sanitizeProvider(attempt.providerKey),
@@ -102,17 +123,83 @@ class SilentLoginShadowDiagnosticStore(
                 finalResult = safeResult,
                 maskedCardCode = safeMasked,
                 isWeakEvidenceSuccess = isWeakEvidenceSuccess,
-                balanceSummary = if (attempt.state == com.example.session.LoginAttemptState.PREPARING ||
-                    attempt.state == com.example.session.LoginAttemptState.IDLE
-                ) {
-                    ""
+                balanceSummary = if (isNewAttempt || isResetState) "" else prev.balanceSummary,
+                balanceSource = if (isNewAttempt || isResetState) "-" else prev.balanceSource,
+                saveLastCardResult = resolvedSaveResult,
+                finalSideEffectsExecuted = finalSideEffectsExecutedOverride
+                    ?: if (isNewAttempt || isResetState) false else prev.finalSideEffectsExecuted,
+                duplicateTerminalCallbacksIgnored = if (isNewAttempt || isResetState) {
+                    0
                 } else {
-                    _snapshot.value.balanceSummary
+                    prev.duplicateTerminalCallbacksIgnored
                 },
                 lastUpdatedAtMs = timeProvider(),
                 alreadyAuthenticated = attempt.alreadyAuthenticated,
                 shouldSaveLastCard = attempt.shouldSaveLastCard,
                 reason = safeReason
+            )
+            _snapshot.value = updatedSnapshot
+            currentEventsSnapshot = _events.value
+        }
+        scheduleSave(currentEventsSnapshot, updatedSnapshot)
+    }
+
+    fun recordLastCardSaveResult(
+        attemptId: String,
+        result: String
+    ) {
+        val cleanResult = result.trim().uppercase(Locale.ROOT).takeIf {
+            it == "SUCCESS" || it == "SKIPPED" || it == "FAILED"
+        } ?: return
+        val currentEventsSnapshot: List<SilentLoginShadowEvent>
+        val updatedSnapshot: SilentLoginShadowSnapshot
+        synchronized(lock) {
+            val prev = _snapshot.value
+            val shortAttempt = shortenId(attemptId)
+            if (shortAttempt != "-" && prev.shortAttemptId != "-" && shortAttempt != prev.shortAttemptId) {
+                return
+            }
+            updatedSnapshot = prev.copy(
+                saveLastCardResult = cleanResult,
+                lastUpdatedAtMs = timeProvider()
+            )
+            _snapshot.value = updatedSnapshot
+            currentEventsSnapshot = _events.value
+        }
+        scheduleSave(currentEventsSnapshot, updatedSnapshot)
+    }
+
+    fun recordSideEffectsExecuted(attemptId: String) {
+        val currentEventsSnapshot: List<SilentLoginShadowEvent>
+        val updatedSnapshot: SilentLoginShadowSnapshot
+        synchronized(lock) {
+            val prev = _snapshot.value
+            val shortAttempt = shortenId(attemptId)
+            if (shortAttempt != "-" && prev.shortAttemptId != "-" && shortAttempt != prev.shortAttemptId) {
+                return
+            }
+            updatedSnapshot = prev.copy(
+                finalSideEffectsExecuted = true,
+                lastUpdatedAtMs = timeProvider()
+            )
+            _snapshot.value = updatedSnapshot
+            currentEventsSnapshot = _events.value
+        }
+        scheduleSave(currentEventsSnapshot, updatedSnapshot)
+    }
+
+    fun recordDuplicateTerminalCallbackIgnored(attemptId: String) {
+        val currentEventsSnapshot: List<SilentLoginShadowEvent>
+        val updatedSnapshot: SilentLoginShadowSnapshot
+        synchronized(lock) {
+            val prev = _snapshot.value
+            val shortAttempt = shortenId(attemptId)
+            if (shortAttempt != "-" && prev.shortAttemptId != "-" && shortAttempt != prev.shortAttemptId) {
+                return
+            }
+            updatedSnapshot = prev.copy(
+                duplicateTerminalCallbacksIgnored = prev.duplicateTerminalCallbacksIgnored + 1,
+                lastUpdatedAtMs = timeProvider()
             )
             _snapshot.value = updatedSnapshot
             currentEventsSnapshot = _events.value
@@ -154,10 +241,12 @@ class SilentLoginShadowDiagnosticStore(
             val effectiveHost = sanitizePortalHost(portalHost).ifBlank { prev.portalHost }
             val effectiveMasked = ensureMaskedCardCode(cardCodeToRedact).ifBlank { prev.maskedCardCode }
             val effectiveMode = sanitizeText(loginMode, cardCodeToRedact).ifBlank { prev.loginMode }
+            val isControlled = isControlledMode(effectiveMode)
 
             updatedSnapshot = prev.copy(
-                monitoringMode = "Shadow Mode",
-                controlsLogin = false,
+                monitoringMode = if (isControlled) "Official Control" else "Shadow Mode",
+                controlsLogin = isControlled,
+                officialResultSource = if (isControlled) "LoginAttemptManager" else "Legacy Preview",
                 shortAttemptId = effectiveAttempt,
                 shortSessionId = effectiveSession,
                 ssid = effectiveSsid,
@@ -166,6 +255,7 @@ class SilentLoginShadowDiagnosticStore(
                 portalHost = effectiveHost,
                 maskedCardCode = effectiveMasked,
                 balanceSummary = if (hasValidBalance) safeSummary else "",
+                balanceSource = if (hasValidBalance) "DOM" else "NONE",
                 lastUpdatedAtMs = timeProvider()
             )
             _snapshot.value = updatedSnapshot
@@ -279,6 +369,7 @@ class SilentLoginShadowDiagnosticStore(
             append("[Snapshot]\n")
             append("Monitoring mode=").append(snap.monitoringMode).append('\n')
             append("Controls login=").append(if (snap.controlsLogin) "نعم" else "لا").append('\n')
+            append("Official result source=").append(snap.officialResultSource.ifBlank { "-" }).append('\n')
             append("Attempt ID=").append(snap.shortAttemptId.ifBlank { "-" }).append('\n')
             append("Session ID=").append(snap.shortSessionId.ifBlank { "-" }).append('\n')
             append("SSID=").append(snap.ssid.ifBlank { "غير متاح" }).append('\n')
@@ -309,6 +400,10 @@ class SilentLoginShadowDiagnosticStore(
             append("Already authenticated=").append(if (snap.alreadyAuthenticated) "نعم" else "لا").append('\n')
             append("Card submitted=").append(if (snap.submitClicked) "نعم" else "لا").append('\n')
             append("Should save last card=").append(if (snap.shouldSaveLastCard) "نعم" else "لا").append('\n')
+            append("Save last card result=").append(snap.saveLastCardResult.ifBlank { "-" }).append('\n')
+            append("Balance source=").append(snap.balanceSource.ifBlank { "-" }).append('\n')
+            append("Final side effects executed=").append(if (snap.finalSideEffectsExecuted) "نعم" else "لا").append('\n')
+            append("Duplicate terminal callbacks ignored=").append(snap.duplicateTerminalCallbacksIgnored).append('\n')
             append("Reason=").append(snap.reason.ifBlank { "-" }).append('\n')
             append("Balance=").append(snap.balanceSummary.ifBlank { "-" }).append('\n')
             append("Card=").append(snap.maskedCardCode.ifBlank { "-" }).append("\n\n")
@@ -404,10 +499,12 @@ class SilentLoginShadowDiagnosticStore(
                 }
             }
             val bounded = if (parsed.size > maxEntries) parsed.takeLast(maxEntries) else parsed
+            val isControlled = isControlledMode(loadedSnapshot.loginMode)
             synchronized(lock) {
                 _snapshot.value = loadedSnapshot.copy(
-                    monitoringMode = "Shadow Mode",
-                    controlsLogin = false
+                    monitoringMode = if (isControlled) "Official Control" else "Shadow Mode",
+                    controlsLogin = isControlled,
+                    officialResultSource = if (isControlled) "LoginAttemptManager" else "Legacy Preview"
                 )
                 _events.value = bounded
             }
@@ -490,6 +587,11 @@ class SilentLoginShadowDiagnosticStore(
             put("card", diagSnapshot.maskedCardCode)
             put("weak", diagSnapshot.isWeakEvidenceSuccess)
             put("bal", diagSnapshot.balanceSummary)
+            put("balSrc", diagSnapshot.balanceSource)
+            put("saveRes", diagSnapshot.saveLastCardResult)
+            put("sideFx", diagSnapshot.finalSideEffectsExecuted)
+            put("dupIgn", diagSnapshot.duplicateTerminalCallbacksIgnored)
+            put("officialSrc", diagSnapshot.officialResultSource)
             put("updatedAt", diagSnapshot.lastUpdatedAtMs)
             put("alreadyAuth", diagSnapshot.alreadyAuthenticated)
             put("saveLast", diagSnapshot.shouldSaveLastCard)
@@ -553,14 +655,20 @@ class SilentLoginShadowDiagnosticStore(
             }
         }
         val netOk: Boolean? = if (obj.has("netOk")) obj.optBoolean("netOk") else null
+        val modeName = sanitizeText(obj.optString("mode", "SILENT"), null)
+        val isControlled = isControlledMode(modeName)
         return SilentLoginShadowSnapshot(
-            monitoringMode = "Shadow Mode",
-            controlsLogin = false,
+            monitoringMode = if (isControlled) "Official Control" else "Shadow Mode",
+            controlsLogin = isControlled,
+            officialResultSource = sanitizeText(
+                obj.optString("officialSrc", if (isControlled) "LoginAttemptManager" else "Legacy Preview"),
+                null
+            ).ifBlank { if (isControlled) "LoginAttemptManager" else "Legacy Preview" },
             shortAttemptId = shortenId(obj.optString("aid", "-")),
             shortSessionId = shortenId(obj.optString("sid", "-")),
             ssid = sanitizeSsid(obj.optString("ssid", "")),
             providerKey = sanitizeProvider(obj.optString("provider", "")),
-            loginMode = sanitizeText(obj.optString("mode", "SILENT"), null),
+            loginMode = modeName,
             state = sanitizeText(obj.optString("state", "IDLE"), null),
             portalHost = sanitizePortalHost(obj.optString("host", "")),
             startedAtMs = obj.optLong("startedAt", 0L),
@@ -577,12 +685,19 @@ class SilentLoginShadowDiagnosticStore(
             maskedCardCode = ensureMaskedCardCode(obj.optString("card", "")),
             isWeakEvidenceSuccess = obj.optBoolean("weak", false),
             balanceSummary = sanitizeSingleBalanceLine(obj.optString("bal", ""), null),
+            balanceSource = sanitizeText(obj.optString("balSrc", "-"), null).ifBlank { "-" },
+            saveLastCardResult = sanitizeText(obj.optString("saveRes", "-"), null).ifBlank { "-" },
+            finalSideEffectsExecuted = obj.optBoolean("sideFx", false),
+            duplicateTerminalCallbacksIgnored = obj.optInt("dupIgn", 0).coerceAtLeast(0),
             lastUpdatedAtMs = obj.optLong("updatedAt", 0L),
             alreadyAuthenticated = obj.optBoolean("alreadyAuth", false),
             shouldSaveLastCard = obj.optBoolean("saveLast", true),
             reason = sanitizeText(obj.optString("snapReason", ""), null)
         )
     }
+
+    private fun isControlledMode(modeName: String): Boolean =
+        modeName.trim().equals(com.example.session.LoginMode.SILENT.name, ignoreCase = true)
 
     private fun sanitizeEvent(
         event: SilentLoginShadowEvent,

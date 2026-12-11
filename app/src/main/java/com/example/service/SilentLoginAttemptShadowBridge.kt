@@ -11,6 +11,7 @@ import com.example.session.LoginAttemptManager
 import com.example.session.LoginAttemptState
 import com.example.session.LoginFailureReason
 import com.example.session.LoginMode
+import com.example.session.LoginResult
 import com.example.session.LoginVerificationEvidence
 import com.example.session.NetworkIdentityNormalizer
 import com.example.session.NetworkSession
@@ -44,6 +45,13 @@ internal object SilentLoginAttemptShadowBridge {
         val shadowAttemptId: String? = null,
         val rejectedByPolicy: Boolean = false,
         val skippedReason: String? = null
+    )
+
+    data class OfficialOutcomeTransition(
+        val accepted: Boolean,
+        val attempt: LoginAttempt? = null,
+        val result: LoginResult? = null,
+        val rejectedAsDuplicateOrStale: Boolean = false
     )
 
     data class ShadowDependencies(
@@ -1173,6 +1181,519 @@ internal object SilentLoginAttemptShadowBridge {
         }
     }
 
+    fun commitOfficialSuccess(
+        context: Context?,
+        handle: ShadowAttemptHandle?,
+        currentServiceAttemptSeq: Long,
+        portalUrlOrHost: String? = null,
+        balanceText: String = "",
+        timeLeftText: String = "",
+        statusDetails: String = "",
+        hasStatusPageDom: Boolean = false,
+        hasLogoutControl: Boolean = false,
+        hasBalanceData: Boolean = false,
+        isKnownSuccessUrl: Boolean = false,
+        internetCheckPassed: Boolean? = null,
+        cardCodeToRedact: String = "",
+        timeProvider: () -> Long = { System.currentTimeMillis() },
+        logger: (String) -> Unit = ::debugLog
+    ): OfficialOutcomeTransition {
+        val deps = resolveDependenciesOrNull(context, logger = logger)
+            ?: return OfficialOutcomeTransition(accepted = false)
+        return commitOfficialSuccessWithDeps(
+            deps = deps,
+            handle = handle,
+            currentServiceAttemptSeq = currentServiceAttemptSeq,
+            portalUrlOrHost = portalUrlOrHost,
+            balanceText = balanceText,
+            timeLeftText = timeLeftText,
+            statusDetails = statusDetails,
+            hasStatusPageDom = hasStatusPageDom,
+            hasLogoutControl = hasLogoutControl,
+            hasBalanceData = hasBalanceData,
+            isKnownSuccessUrl = isKnownSuccessUrl,
+            internetCheckPassed = internetCheckPassed,
+            cardCodeToRedact = cardCodeToRedact,
+            timeProvider = timeProvider,
+            logger = logger
+        )
+    }
+
+    fun commitOfficialSuccessWithDeps(
+        deps: ShadowDependencies,
+        handle: ShadowAttemptHandle?,
+        currentServiceAttemptSeq: Long,
+        portalUrlOrHost: String? = null,
+        balanceText: String = "",
+        timeLeftText: String = "",
+        statusDetails: String = "",
+        hasStatusPageDom: Boolean = false,
+        hasLogoutControl: Boolean = false,
+        hasBalanceData: Boolean = false,
+        isKnownSuccessUrl: Boolean = false,
+        internetCheckPassed: Boolean? = null,
+        cardCodeToRedact: String = "",
+        timeProvider: () -> Long = { System.currentTimeMillis() },
+        logger: (String) -> Unit = ::debugLog
+    ): OfficialOutcomeTransition {
+        return runCatching {
+            val current = validateBoundAttempt(
+                deps = deps,
+                handle = handle,
+                currentServiceAttemptSeq = currentServiceAttemptSeq,
+                stage = "official_success",
+                timeProvider = timeProvider
+            ) ?: return@runCatching OfficialOutcomeTransition(
+                accepted = false,
+                rejectedAsDuplicateOrStale = true
+            )
+
+            val safeHost = SilentLoginShadowDiagnosticStore.sanitizePortalHost(portalUrlOrHost).ifBlank { null }
+            val strongEvidences = buildSet {
+                if (hasStatusPageDom) add(LoginVerificationEvidence.STATUS_PAGE_DOM)
+                if (hasLogoutControl) add(LoginVerificationEvidence.LOGOUT_BUTTON_PRESENT)
+                if (hasBalanceData || balanceText.isNotBlank() || timeLeftText.isNotBlank()) {
+                    add(LoginVerificationEvidence.BALANCE_OR_TIME_EXTRACTED)
+                }
+                if (internetCheckPassed == true) add(LoginVerificationEvidence.REAL_INTERNET_CONFIRMED)
+            }
+            val evidences = buildSet {
+                addAll(strongEvidences)
+                if (strongEvidences.isNotEmpty() && isKnownSuccessUrl) {
+                    add(LoginVerificationEvidence.STATUS_URL_REDIRECT)
+                }
+                if (strongEvidences.size >= 2) {
+                    add(LoginVerificationEvidence.COMBINED_SIGNALS)
+                }
+            }
+
+            if (!current.state.canTransitionTo(LoginAttemptState.SUCCESS)) {
+                deps.diagnosticStore.recordEvent(
+                    event = buildEvent(
+                        timestamp = timeProvider(),
+                        type = SilentLoginShadowEventType.SHADOW_SKIPPED,
+                        attempt = current,
+                        portalHostOverride = safeHost.orEmpty(),
+                        reason = "official_success_without_verifying_${current.state.name}"
+                    ),
+                    secretCardCode = cardCodeToRedact
+                )
+                return@runCatching OfficialOutcomeTransition(accepted = false)
+            }
+
+            if (strongEvidences.isEmpty()) {
+                // Weak evidence only (e.g. URL shift / host only) MUST NEVER produce LoginResult.Success in 1.1.0.
+                val failed = deps.manager.completeFailureResult(
+                    attemptId = current.attemptId,
+                    reason = LoginFailureReason.UNVERIFIED_AFTER_SUBMIT,
+                    rawPortalMessage = "weak_success_signal_only",
+                    userMessage = "تعذر تأكيد نجاح الدخول",
+                    internetCheckPassed = internetCheckPassed
+                ) ?: run {
+                    deps.diagnosticStore.recordDuplicateTerminalCallbackIgnored(current.attemptId)
+                    return@runCatching OfficialOutcomeTransition(
+                        accepted = false,
+                        rejectedAsDuplicateOrStale = true
+                    )
+                }
+                val weakEvidenceList = listOf("WEAK_SIGNAL_ONLY")
+                deps.diagnosticStore.updateSnapshotFromAttempt(
+                    attempt = failed,
+                    finalResultOverride = "FAILURE",
+                    isWeakEvidenceSuccess = true,
+                    evidencesOverride = weakEvidenceList,
+                    saveLastCardResultOverride = "SKIPPED"
+                )
+                deps.diagnosticStore.recordEvent(
+                    event = buildEvent(
+                        timestamp = failed.finishedAt ?: timeProvider(),
+                        type = SilentLoginShadowEventType.SUCCESS_OBSERVED_WITH_WEAK_EVIDENCE,
+                        attempt = failed,
+                        portalHostOverride = safeHost.orEmpty(),
+                        verificationEvidencesOverride = weakEvidenceList,
+                        finalResult = "FAILURE",
+                        reason = "weak_evidence_rejected_as_unverified",
+                        isWeakEvidenceSuccess = true
+                    ),
+                    secretCardCode = cardCodeToRedact
+                )
+                deps.diagnosticStore.recordEvent(
+                    event = buildEvent(
+                        timestamp = failed.finishedAt ?: timeProvider(),
+                        type = SilentLoginShadowEventType.FAILURE_OBSERVED,
+                        attempt = failed,
+                        portalHostOverride = safeHost.orEmpty(),
+                        finalResult = "FAILURE",
+                        reason = "weak_evidence_rejected_as_unverified"
+                    ),
+                    secretCardCode = cardCodeToRedact
+                )
+                return@runCatching OfficialOutcomeTransition(
+                    accepted = true,
+                    attempt = failed,
+                    result = failed.result
+                )
+            }
+
+            val completed = deps.manager.completeSuccessResult(
+                attemptId = current.attemptId,
+                evidences = evidences,
+                balanceText = balanceText.ifBlank { null },
+                timeLeftText = timeLeftText.ifBlank { null },
+                statusDetails = statusDetails.ifBlank { null },
+                portalHost = safeHost,
+                internetCheckPassed = internetCheckPassed
+            ) ?: run {
+                deps.diagnosticStore.recordDuplicateTerminalCallbackIgnored(current.attemptId)
+                return@runCatching OfficialOutcomeTransition(
+                    accepted = false,
+                    rejectedAsDuplicateOrStale = true
+                )
+            }
+
+            deps.diagnosticStore.updateSnapshotFromAttempt(completed)
+            deps.diagnosticStore.recordEvent(
+                event = buildEvent(
+                    timestamp = completed.finishedAt ?: timeProvider(),
+                    type = SilentLoginShadowEventType.SUCCESS_OBSERVED,
+                    attempt = completed,
+                    finalResult = "SUCCESS"
+                ),
+                secretCardCode = cardCodeToRedact
+            )
+            OfficialOutcomeTransition(
+                accepted = true,
+                attempt = completed,
+                result = completed.result
+            )
+        }.getOrElse { error ->
+            containError(deps, "commitOfficialSuccess", error, timeProvider, logger)
+            OfficialOutcomeTransition(accepted = false)
+        }
+    }
+
+    fun commitOfficialAlreadyAuthenticated(
+        context: Context?,
+        handle: ShadowAttemptHandle?,
+        currentServiceAttemptSeq: Long,
+        portalUrlOrHost: String? = null,
+        balanceText: String = "",
+        timeLeftText: String = "",
+        statusDetails: String = "",
+        hasStatusPage: Boolean = false,
+        hasLogoutControl: Boolean = false,
+        hasBalanceData: Boolean = false,
+        isValidatedWifiSession: Boolean = false,
+        internetCheckPassed: Boolean? = null,
+        cardCodeToRedact: String = "",
+        timeProvider: () -> Long = { System.currentTimeMillis() },
+        logger: (String) -> Unit = ::debugLog
+    ): OfficialOutcomeTransition {
+        val deps = resolveDependenciesOrNull(context, logger = logger)
+            ?: return OfficialOutcomeTransition(accepted = false)
+        return commitOfficialAlreadyAuthenticatedWithDeps(
+            deps = deps,
+            handle = handle,
+            currentServiceAttemptSeq = currentServiceAttemptSeq,
+            portalUrlOrHost = portalUrlOrHost,
+            balanceText = balanceText,
+            timeLeftText = timeLeftText,
+            statusDetails = statusDetails,
+            hasStatusPage = hasStatusPage,
+            hasLogoutControl = hasLogoutControl,
+            hasBalanceData = hasBalanceData,
+            isValidatedWifiSession = isValidatedWifiSession,
+            internetCheckPassed = internetCheckPassed,
+            cardCodeToRedact = cardCodeToRedact,
+            timeProvider = timeProvider,
+            logger = logger
+        )
+    }
+
+    fun commitOfficialAlreadyAuthenticatedWithDeps(
+        deps: ShadowDependencies,
+        handle: ShadowAttemptHandle?,
+        currentServiceAttemptSeq: Long,
+        portalUrlOrHost: String? = null,
+        balanceText: String = "",
+        timeLeftText: String = "",
+        statusDetails: String = "",
+        hasStatusPage: Boolean = false,
+        hasLogoutControl: Boolean = false,
+        hasBalanceData: Boolean = false,
+        isValidatedWifiSession: Boolean = false,
+        internetCheckPassed: Boolean? = null,
+        cardCodeToRedact: String = "",
+        timeProvider: () -> Long = { System.currentTimeMillis() },
+        logger: (String) -> Unit = ::debugLog
+    ): OfficialOutcomeTransition {
+        return runCatching {
+            val current = validateBoundAttempt(
+                deps = deps,
+                handle = handle,
+                currentServiceAttemptSeq = currentServiceAttemptSeq,
+                stage = "official_already_authenticated",
+                timeProvider = timeProvider
+            ) ?: return@runCatching OfficialOutcomeTransition(
+                accepted = false,
+                rejectedAsDuplicateOrStale = true
+            )
+
+            val safeHost = SilentLoginShadowDiagnosticStore.sanitizePortalHost(portalUrlOrHost).ifBlank { null }
+            val evidences = buildAlreadyAuthenticatedEvidences(
+                hasStatusPage = hasStatusPage,
+                hasLogoutControl = hasLogoutControl,
+                hasBalanceData = hasBalanceData || balanceText.isNotBlank() || timeLeftText.isNotBlank(),
+                isValidatedWifiSession = isValidatedWifiSession,
+                internetCheckPassed = internetCheckPassed
+            )
+            if (evidences.isEmpty()) {
+                deps.diagnosticStore.recordEvent(
+                    event = buildEvent(
+                        timestamp = timeProvider(),
+                        type = SilentLoginShadowEventType.SHADOW_SKIPPED,
+                        attempt = current,
+                        portalHostOverride = safeHost.orEmpty(),
+                        reason = "already_authenticated_no_evidence"
+                    ),
+                    secretCardCode = cardCodeToRedact
+                )
+                return@runCatching OfficialOutcomeTransition(accepted = false)
+            }
+
+            if (!current.state.canTransitionTo(LoginAttemptState.ALREADY_AUTHENTICATED)) {
+                deps.diagnosticStore.recordEvent(
+                    event = buildEvent(
+                        timestamp = timeProvider(),
+                        type = SilentLoginShadowEventType.SHADOW_SKIPPED,
+                        attempt = current,
+                        portalHostOverride = safeHost.orEmpty(),
+                        reason = "already_authenticated_disallowed_from_${current.state.name}"
+                    ),
+                    secretCardCode = cardCodeToRedact
+                )
+                return@runCatching OfficialOutcomeTransition(accepted = false)
+            }
+
+            val completed = deps.manager.completeAlreadyAuthenticatedResult(
+                attemptId = current.attemptId,
+                evidences = evidences,
+                balanceText = balanceText.ifBlank { null },
+                timeLeftText = timeLeftText.ifBlank { null },
+                statusDetails = statusDetails.ifBlank { null },
+                portalHost = safeHost,
+                internetCheckPassed = internetCheckPassed
+            ) ?: run {
+                deps.diagnosticStore.recordDuplicateTerminalCallbackIgnored(current.attemptId)
+                return@runCatching OfficialOutcomeTransition(
+                    accepted = false,
+                    rejectedAsDuplicateOrStale = true
+                )
+            }
+
+            deps.diagnosticStore.updateSnapshotFromAttempt(
+                attempt = completed,
+                saveLastCardResultOverride = "SKIPPED"
+            )
+            val ts = completed.finishedAt ?: timeProvider()
+            deps.diagnosticStore.recordEvent(
+                event = buildEvent(
+                    timestamp = ts,
+                    type = SilentLoginShadowEventType.ALREADY_AUTHENTICATED_DETECTED,
+                    attempt = completed,
+                    finalResult = "ALREADY_AUTHENTICATED",
+                    reason = LoginAttemptManager.ALREADY_AUTHENTICATED_REASON_AR
+                ),
+                secretCardCode = cardCodeToRedact
+            )
+            if (completed.maskedCardCode.isNotBlank() || cardCodeToRedact.isNotBlank()) {
+                deps.diagnosticStore.recordEvent(
+                    event = buildEvent(
+                        timestamp = ts,
+                        type = SilentLoginShadowEventType.CARD_NOT_SUBMITTED,
+                        attempt = completed,
+                        finalResult = "ALREADY_AUTHENTICATED",
+                        reason = LoginAttemptManager.ALREADY_AUTHENTICATED_REASON_AR
+                    ),
+                    secretCardCode = cardCodeToRedact
+                )
+            }
+            deps.diagnosticStore.recordEvent(
+                event = buildEvent(
+                    timestamp = ts,
+                    type = SilentLoginShadowEventType.LAST_CARD_SAVE_SKIPPED_ALREADY_AUTHENTICATED_NO_SUBMIT,
+                    attempt = completed,
+                    finalResult = "ALREADY_AUTHENTICATED",
+                    reason = "already_authenticated_without_submit"
+                ),
+                secretCardCode = cardCodeToRedact
+            )
+            OfficialOutcomeTransition(
+                accepted = true,
+                attempt = completed,
+                result = completed.result
+            )
+        }.getOrElse { error ->
+            containError(deps, "commitOfficialAlreadyAuthenticated", error, timeProvider, logger)
+            OfficialOutcomeTransition(accepted = false)
+        }
+    }
+
+    fun commitOfficialFailure(
+        context: Context?,
+        handle: ShadowAttemptHandle?,
+        currentServiceAttemptSeq: Long,
+        explicitReason: LoginFailureReason = LoginFailureReason.UNKNOWN,
+        rawPortalMessage: String? = null,
+        userMessageOverride: String? = null,
+        portalUrlOrHost: String? = null,
+        internetCheckPassed: Boolean? = null,
+        cardCodeToRedact: String = "",
+        timeProvider: () -> Long = { System.currentTimeMillis() },
+        logger: (String) -> Unit = ::debugLog
+    ): OfficialOutcomeTransition {
+        val deps = resolveDependenciesOrNull(context, logger = logger)
+            ?: return OfficialOutcomeTransition(accepted = false)
+        return commitOfficialFailureWithDeps(
+            deps = deps,
+            handle = handle,
+            currentServiceAttemptSeq = currentServiceAttemptSeq,
+            explicitReason = explicitReason,
+            rawPortalMessage = rawPortalMessage,
+            userMessageOverride = userMessageOverride,
+            portalUrlOrHost = portalUrlOrHost,
+            internetCheckPassed = internetCheckPassed,
+            cardCodeToRedact = cardCodeToRedact,
+            timeProvider = timeProvider,
+            logger = logger
+        )
+    }
+
+    fun commitOfficialFailureWithDeps(
+        deps: ShadowDependencies,
+        handle: ShadowAttemptHandle?,
+        currentServiceAttemptSeq: Long,
+        explicitReason: LoginFailureReason = LoginFailureReason.UNKNOWN,
+        rawPortalMessage: String? = null,
+        userMessageOverride: String? = null,
+        portalUrlOrHost: String? = null,
+        internetCheckPassed: Boolean? = null,
+        cardCodeToRedact: String = "",
+        timeProvider: () -> Long = { System.currentTimeMillis() },
+        logger: (String) -> Unit = ::debugLog
+    ): OfficialOutcomeTransition {
+        return runCatching {
+            val current = validateBoundAttempt(
+                deps = deps,
+                handle = handle,
+                currentServiceAttemptSeq = currentServiceAttemptSeq,
+                stage = "official_failure",
+                timeProvider = timeProvider
+            ) ?: return@runCatching OfficialOutcomeTransition(
+                accepted = false,
+                rejectedAsDuplicateOrStale = true
+            )
+
+            val sensitiveToRedact = cardCodeToRedact.trim()
+                .takeIf { it.isNotEmpty() }
+                ?.let { runCatching { SensitiveCardCode.from(it) }.getOrNull() }
+                ?: current.cardCode
+
+            val classified = PortalErrorClassifier.classifyFailure(
+                explicitReason = explicitReason,
+                rawPortalMessage = rawPortalMessage,
+                cardCodeToRedact = sensitiveToRedact
+            )
+
+            val completed = deps.manager.completeFailureResult(
+                attemptId = current.attemptId,
+                reason = classified.reason,
+                rawPortalMessage = rawPortalMessage,
+                userMessage = userMessageOverride ?: classified.userMessage,
+                internetCheckPassed = internetCheckPassed
+            ) ?: run {
+                deps.diagnosticStore.recordDuplicateTerminalCallbackIgnored(current.attemptId)
+                return@runCatching OfficialOutcomeTransition(
+                    accepted = false,
+                    rejectedAsDuplicateOrStale = true
+                )
+            }
+
+            val effectiveHost = SilentLoginShadowDiagnosticStore.sanitizePortalHost(portalUrlOrHost)
+                .ifBlank { completed.portalHost.orEmpty() }
+            deps.diagnosticStore.updateSnapshotFromAttempt(
+                attempt = completed,
+                saveLastCardResultOverride = "SKIPPED"
+            )
+            deps.diagnosticStore.recordEvent(
+                event = buildEvent(
+                    timestamp = completed.finishedAt ?: timeProvider(),
+                    type = SilentLoginShadowEventType.FAILURE_OBSERVED,
+                    attempt = completed,
+                    portalHostOverride = effectiveHost,
+                    finalResult = "FAILURE",
+                    reason = classified.sanitizedRawMessage.takeIf { it.isNotBlank() }
+                ),
+                secretCardCode = cardCodeToRedact
+            )
+            OfficialOutcomeTransition(
+                accepted = true,
+                attempt = completed,
+                result = completed.result
+            )
+        }.getOrElse { error ->
+            containError(deps, "commitOfficialFailure", error, timeProvider, logger)
+            OfficialOutcomeTransition(accepted = false)
+        }
+    }
+
+    fun onLastCardSaveOutcome(
+        context: Context?,
+        attemptId: String,
+        outcomeStatus: String,
+        reason: String? = null,
+        portalUrlOrHost: String? = null,
+        cardCodeToRedact: String = "",
+        timeProvider: () -> Long = { System.currentTimeMillis() },
+        logger: (String) -> Unit = ::debugLog
+    ) {
+        val deps = resolveDependenciesOrNull(context, logger = logger) ?: return
+        runCatching {
+            deps.diagnosticStore.recordLastCardSaveResult(attemptId, outcomeStatus)
+            if (outcomeStatus.equals("FAILED", ignoreCase = true)) {
+                val current = deps.manager.currentAttempt.value
+                val safeHost = SilentLoginShadowDiagnosticStore.sanitizePortalHost(portalUrlOrHost)
+                    .ifBlank { current?.portalHost.orEmpty() }
+                if (current != null) {
+                    deps.diagnosticStore.recordEvent(
+                        event = buildEvent(
+                            timestamp = timeProvider(),
+                            type = SilentLoginShadowEventType.LAST_CARD_SAVE_FAILED,
+                            attempt = current,
+                            portalHostOverride = safeHost,
+                            finalResult = "SUCCESS",
+                            reason = reason ?: "last_card_save_failed"
+                        ),
+                        secretCardCode = cardCodeToRedact
+                    )
+                }
+            }
+        }.onFailure { error ->
+            containError(deps, "onLastCardSaveOutcome", error, timeProvider, logger)
+        }
+    }
+
+    fun onSideEffectsExecuted(
+        context: Context?,
+        attemptId: String,
+        logger: (String) -> Unit = ::debugLog
+    ) {
+        val deps = resolveDependenciesOrNull(context, logger = logger) ?: return
+        runCatching {
+            deps.diagnosticStore.recordSideEffectsExecuted(attemptId)
+        }
+    }
+
     fun onCancelledObserved(
         context: Context?,
         handle: ShadowAttemptHandle?,
@@ -1212,7 +1733,10 @@ internal object SilentLoginAttemptShadowBridge {
             val cancelled = deps.manager.cancelAttempt(current.attemptId)
             if (cancelled) {
                 val updated = deps.manager.currentAttempt.value ?: return@runCatching
-                deps.diagnosticStore.updateSnapshotFromAttempt(updated)
+                deps.diagnosticStore.updateSnapshotFromAttempt(
+                    attempt = updated,
+                    saveLastCardResultOverride = "SKIPPED"
+                )
                 deps.diagnosticStore.recordEvent(
                     buildEvent(
                         timestamp = updated.finishedAt ?: timeProvider(),
@@ -1286,6 +1810,7 @@ internal object SilentLoginAttemptShadowBridge {
             val current = deps.manager.currentAttempt.value ?: return@runCatching
             val attemptId = handle?.shadowAttemptId ?: current.attemptId
             if (current.attemptId != attemptId) return@runCatching
+            deps.diagnosticStore.recordDuplicateTerminalCallbackIgnored(current.attemptId)
             deps.diagnosticStore.recordEvent(
                 buildEvent(
                     timestamp = timeProvider(),
@@ -1353,6 +1878,7 @@ internal object SilentLoginAttemptShadowBridge {
         }
 
         if (current.isTerminal) {
+            deps.diagnosticStore.recordDuplicateTerminalCallbackIgnored(current.attemptId)
             deps.diagnosticStore.recordEvent(
                 buildEvent(
                     timestamp = timeProvider(),

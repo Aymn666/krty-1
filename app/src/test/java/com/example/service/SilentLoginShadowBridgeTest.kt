@@ -212,8 +212,9 @@ class SilentLoginShadowBridgeTest {
         assertTrue(finalAttempt.evidences.contains(LoginVerificationEvidence.REAL_INTERNET_CONFIRMED))
 
         val snap = deps.diagnosticStore.snapshot.value
-        assertEquals("Shadow Mode", snap.monitoringMode)
-        assertFalse(snap.controlsLogin)
+        assertEquals("Official Control", snap.monitoringMode)
+        assertTrue(snap.controlsLogin)
+        assertEquals("LoginAttemptManager", snap.officialResultSource)
         assertEquals("FADHA.NET_41 5G", snap.ssid)
         assertEquals("FADHA", snap.providerKey)
         assertEquals("c.net", snap.portalHost)
@@ -684,9 +685,9 @@ class SilentLoginShadowBridgeTest {
         }
 
         composeRule.onNodeWithTag("shadow_diag_tab_login_attempt").assertIsDisplayed().performClick()
-        composeRule.onNodeWithText("هذه البيانات للمراقبة فقط ولا تتحكم حالياً في نتيجة تسجيل الدخول.").assertIsDisplayed()
+        composeRule.onNodeWithText("المصدر الرسمي لنتيجة الدخول الصامت: LoginAttemptManager (المعاينة لا تزال في Shadow Mode).").assertIsDisplayed()
         composeRule.onNodeWithTag("login_attempt_diag_snapshot_card").assertIsDisplayed()
-        composeRule.onNodeWithText("Shadow Mode").assertIsDisplayed()
+        composeRule.onNodeWithText("Official Control").assertIsDisplayed()
         composeRule.onNodeWithText("يتحكم في الدخول").assertIsDisplayed()
         composeRule.onNodeWithText("FADHA.NET_41").assertIsDisplayed()
         composeRule.onNodeWithText("5011••26").assertExists()

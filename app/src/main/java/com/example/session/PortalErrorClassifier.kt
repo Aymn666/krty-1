@@ -170,6 +170,8 @@ object PortalErrorClassifier {
                 "invalid pin",
                 "authentication failed",
                 "الكرت غير صحيح",
+                "الكرت غير موجود",
+                "المستخدم غير موجود",
                 "رقم الكرت خطأ",
                 "رقم الكرت غير صحيح",
                 "الرمز غير صحيح",

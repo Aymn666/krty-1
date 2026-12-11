@@ -27,13 +27,14 @@ enum class SilentLoginShadowEventType {
     CANCELLED_OBSERVED,
     STALE_CALLBACK_REJECTED,
     TERMINAL_CALLBACK_IGNORED,
+    LAST_CARD_SAVE_FAILED,
     SHADOW_SKIPPED,
     SHADOW_ERROR_CONTAINED
 }
 
 /**
- * Privacy-safe, sanitized diagnostic event representing a single Shadow Mode observation
- * of a silent portal login attempt.
+ * Privacy-safe, sanitized diagnostic event representing a single observation
+ * of a portal login attempt.
  */
 data class SilentLoginShadowEvent(
     val timestamp: Long,
@@ -62,11 +63,12 @@ data class SilentLoginShadowEvent(
 )
 
 /**
- * Redacted, read-only snapshot of the latest observed silent login attempt in Shadow Mode.
+ * Redacted, read-only snapshot of the latest observed silent/preview login attempt.
  */
 data class SilentLoginShadowSnapshot(
     val monitoringMode: String = "Shadow Mode",
     val controlsLogin: Boolean = false,
+    val officialResultSource: String = "-",
     val shortAttemptId: String = "-",
     val shortSessionId: String = "-",
     val ssid: String = "",
@@ -88,6 +90,10 @@ data class SilentLoginShadowSnapshot(
     val maskedCardCode: String = "",
     val isWeakEvidenceSuccess: Boolean = false,
     val balanceSummary: String = "",
+    val balanceSource: String = "-",
+    val saveLastCardResult: String = "-",
+    val finalSideEffectsExecuted: Boolean = false,
+    val duplicateTerminalCallbacksIgnored: Int = 0,
     val lastUpdatedAtMs: Long = 0L,
     val alreadyAuthenticated: Boolean = false,
     val shouldSaveLastCard: Boolean = true,

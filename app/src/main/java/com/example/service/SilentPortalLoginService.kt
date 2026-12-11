@@ -54,15 +54,21 @@ import com.example.R
 import com.example.data.local.LastCardByProviderStore
 import com.example.data.local.PortalSaveVerificationInput
 import com.example.data.local.SaveLastCardOutcome
+import com.example.session.LoginAttempt
+import com.example.session.LoginAttemptManager
 import com.example.session.LoginFailureReason
+import com.example.session.LoginResult
 import com.example.session.LoginVerificationEvidence
 import com.example.session.NetworkIdentityNormalizer
+import com.example.session.PortalErrorClassifier
 import com.example.session.diagnostics.LastCardDiagnosticStore
 import com.example.session.diagnostics.LastCardIdentitySource
 import com.example.session.diagnostics.LastCardSaveRejectedReason
+import com.example.session.diagnostics.LastCardSaveResultStatus
 import com.example.session.diagnostics.LastCardSuccessEvidence
 import com.example.session.diagnostics.SilentLoginShadowDiagnosticStore
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import com.example.ui.components.SilentLoginStatusPill
 import com.example.ui.theme.KartiTheme
 import com.example.utils.PermissionHelper
@@ -143,6 +149,7 @@ class SilentPortalLoginService :
     private var timeoutJob: Job? = null
     private var saveAndFinalizeJob: Job? = null
     private var autoFinishJob: Job? = null
+    private val executedSideEffectAttemptIds = ConcurrentHashMap.newKeySet<String>()
 
     override fun onCreate() {
         savedStateRegistryController.performRestore(null)
@@ -160,24 +167,30 @@ class SilentPortalLoginService :
         }
 
         val networkExtra = intent?.getStringExtra(EXTRA_NETWORK_NAME).orEmpty()
-        val attemptId = ++attemptSeq
+        val candidateAttemptSeq = attemptSeq + 1
         val frozenAttempt = freezeAttemptSnapshot(
             context = applicationContext,
-            attemptId = attemptId,
+            attemptId = candidateAttemptSeq,
             cardCode = code,
             fallbackSsid = networkExtra
         )
-        currentAttemptSnapshot = frozenAttempt
-        activeCode = frozenAttempt.fixedCardCode
-        activeNetworkName = frozenAttempt.fixedSsid
-        currentShadowHandle = SilentLoginAttemptShadowBridge.onAttemptStarted(
+        val shadowHandle = SilentLoginAttemptShadowBridge.onAttemptStarted(
             context = applicationContext,
-            serviceAttemptSeq = attemptId,
+            serviceAttemptSeq = candidateAttemptSeq,
             cardCode = frozenAttempt.fixedCardCode,
             fixedSsid = frozenAttempt.fixedSsid,
             fixedProviderKey = frozenAttempt.fixedProviderKey,
             portalUrlOrHost = frozenAttempt.portalHostEvidence
         )
+        if (shadowHandle.rejectedByPolicy) {
+            return START_NOT_STICKY
+        }
+
+        attemptSeq = candidateAttemptSeq
+        currentAttemptSnapshot = frozenAttempt
+        activeCode = frozenAttempt.fixedCardCode
+        activeNetworkName = frozenAttempt.fixedSsid
+        currentShadowHandle = shadowHandle
 
         startLoginAttempt()
         return START_NOT_STICKY
@@ -238,14 +251,9 @@ class SilentPortalLoginService :
                 return@launch
             }
             if (!isTerminalState) {
-                CardDispatchCoordinator.copyToClipboard(
-                    this@SilentPortalLoginService,
-                    activeCode,
-                    showToast = false
-                )
                 handleError(
-                    "⚠️ لم يتم تسجيل الدخول، يرجى التحقق من الكرت أو الشبكة",
-                    LoginFailureReason.TIMEOUT
+                    message = "انتهت مهلة انتظار استجابة البوابة",
+                    explicitReason = LoginFailureReason.TIMEOUT
                 )
             }
         }
@@ -545,14 +553,9 @@ class SilentPortalLoginService :
                             )
                             view?.loadUrl(WifiPortalHelper.CAPTIVE_PROBE_URL)
                         } else {
-                            CardDispatchCoordinator.copyToClipboard(
-                                this@SilentPortalLoginService,
-                                activeCode,
-                                showToast = false
-                            )
                             handleError(
-                                "تعذر الوصول لبوابة الشبكة — تم نسخ الكود ($activeCode)",
-                                LoginFailureReason.PORTAL_UNREACHABLE
+                                message = "تعذر الوصول لبوابة الشبكة",
+                                explicitReason = LoginFailureReason.PORTAL_UNREACHABLE
                             )
                         }
                     }
@@ -696,14 +699,9 @@ class SilentPortalLoginService :
                     portalUrlOrHost = currentUrl
                 )
                 if (!isPageLoading && injectionAttempts >= 3) {
-                    CardDispatchCoordinator.copyToClipboard(
-                        this@SilentPortalLoginService,
-                        activeCode,
-                        showToast = false
-                    )
                     handleError(
-                        "تم تعبئة الكود لكن تعذر الضغط على زر الدخول تلقائياً",
-                        LoginFailureReason.SUBMIT_BUTTON_NOT_FOUND
+                        message = "تم تعبئة الكود لكن تعذر الضغط على زر الدخول تلقائياً",
+                        explicitReason = LoginFailureReason.SUBMIT_BUTTON_NOT_FOUND
                     )
                 } else if (!isPageLoading) {
                     scheduleRetryInject(wv)
@@ -787,14 +785,9 @@ class SilentPortalLoginService :
                                     portalUrlOrHost = currentUrl
                                 )
                             }
-                            CardDispatchCoordinator.copyToClipboard(
-                                this@SilentPortalLoginService,
-                                activeCode,
-                                showToast = false
-                            )
                             handleError(
-                                "لم يُعثر على حقل الكرت في البوابة — تم نسخ الكود ($activeCode)",
-                                LoginFailureReason.FORM_NOT_FOUND
+                                message = "لم يُعثر على حقل الكرت في البوابة",
+                                explicitReason = LoginFailureReason.FORM_NOT_FOUND
                             )
                         }
                     }
@@ -908,7 +901,7 @@ class SilentPortalLoginService :
             }
             if (isTerminalState) return@launch
 
-            verifyPostReloadState(wv, preReloadSnapshot)
+            verifyPostReloadState(wv, preReloadSnapshot, cbSeq)
         }
     }
 
@@ -935,11 +928,15 @@ class SilentPortalLoginService :
         return withTimeoutOrNull(1_500L) { signal.await() }.orEmpty()
     }
 
-    private suspend fun verifyPostReloadState(wv: WebView, preReloadJson: JSONObject?) {
-        if (isTerminalState) return
+    private suspend fun verifyPostReloadState(
+        wv: WebView,
+        preReloadJson: JSONObject?,
+        boundSeq: Long = attemptSeq
+    ) {
+        if (boundSeq != attemptSeq || isTerminalState) return
 
         var json = evaluateInspectorOnce(wv)
-        if (isTerminalState) return
+        if (boundSeq != attemptSeq || isTerminalState) return
 
         var pageUrl = json?.optString("url", wv.url.orEmpty()).orEmpty()
         // Stock MikroTik /alogin.html redirects to /status via meta-refresh; wait briefly to capture balance if so
@@ -947,7 +944,7 @@ class SilentPortalLoginService :
             json?.optString("remainingBalanceRaw", "").isNullOrBlank()
         ) {
             delay(1_500L)
-            if (isTerminalState) return
+            if (boundSeq != attemptSeq || isTerminalState) return
             val updated = evaluateInspectorOnce(wv)
             if (updated != null) {
                 json = updated
@@ -970,6 +967,12 @@ class SilentPortalLoginService :
         val isKnownStatusUrl = WifiPortalHelper.isBalanceOrStatusUrl(pageUrl)
         val hasStatusDom = !hasLoginInput && !hasErrorKeywords &&
             (hasLogoutButton || hasBalanceKeywords || statusDetails.isNotBlank())
+        val hasDomStrongEvidence = hasStatusDom ||
+            hasLogoutButton ||
+            balanceText.isNotBlank() ||
+            timeLeftText.isNotBlank() ||
+            hasBalanceKeywords
+
         lastObservedHasLogoutControl = hasLogoutButton
         lastObservedHasBalanceData = balanceText.isNotBlank() || timeLeftText.isNotBlank() || hasBalanceKeywords
         lastObservedIsKnownSuccessUrl = isKnownStatusUrl
@@ -1000,7 +1003,9 @@ class SilentPortalLoginService :
             )
         )
 
-        if (initialDecision.shouldSave) {
+        // Require at least one strong DOM/logout/balance evidence before accepting pre-probe success.
+        // URL redirection alone (/index.html or c.net) must be confirmed via real internet probe.
+        if (initialDecision.shouldSave && hasDomStrongEvidence) {
             handleSuccess(
                 balanceText = balanceText,
                 timeLeftText = timeLeftText,
@@ -1013,7 +1018,11 @@ class SilentPortalLoginService :
         }
 
         // 2. If login input is gone and no portal error detected, confirm via real end-to-end internet probe
-        var finalRejectedReason = initialDecision.rejectedReason
+        var finalRejectedReason = if (initialDecision.shouldSave && !hasDomStrongEvidence) {
+            LastCardSaveRejectedReason.NO_SUCCESS_EVIDENCE
+        } else {
+            initialDecision.rejectedReason
+        }
         if (!hasLoginInput &&
             initialDecision.rejectedReason != LastCardSaveRejectedReason.PORTAL_ERROR_DETECTED &&
             initialDecision.rejectedReason != LastCardSaveRejectedReason.LOGIN_INPUT_STILL_VISIBLE
@@ -1028,7 +1037,7 @@ class SilentPortalLoginService :
                 expectedNetworkHandle = sessionHandle
             )
             lastObservedInternetCheckPassed = realInternetConfirmed
-            if (isTerminalState) return
+            if (boundSeq != attemptSeq || isTerminalState) return
             val probeDecision = LastCardByProviderStore.evaluatePortalLoginSuccessForSave(
                 PortalSaveVerificationInput(
                     wasActuallySubmitted = hasSubmittedCode,
@@ -1046,7 +1055,7 @@ class SilentPortalLoginService :
                     hasVerifiedInternetAccess = realInternetConfirmed
                 )
             )
-            if (probeDecision.shouldSave) {
+            if (probeDecision.shouldSave && realInternetConfirmed) {
                 handleSuccess(
                     balanceText = balanceText,
                     timeLeftText = timeLeftText,
@@ -1057,22 +1066,11 @@ class SilentPortalLoginService :
                 )
                 return
             }
-            finalRejectedReason = probeDecision.rejectedReason
-        }
-
-        // 3. Otherwise login did not succeed -> record rejected reason in diagnostics and report exact error
-        val attempt = currentAttemptSnapshot
-        if (attempt != null) {
-            LastCardDiagnosticStore.getInstance(applicationContext).recordSaveRejected(
-                ssid = attempt.fixedSsid,
-                providerKey = attempt.fixedProviderKey,
-                identitySource = attempt.identitySource,
-                storedKey = attempt.fixedProviderKey.takeIf { it.isNotBlank() }?.let { LastCardByProviderStore.codeKey(it) }.orEmpty(),
-                maskedCode = LastCardByProviderStore.maskCardCode(attempt.fixedCardCode),
-                rejectedReason = finalRejectedReason,
-                portalHostEvidence = NetworkIdentityNormalizer.extractPortalHostForEvidence(pageUrl.ifBlank { attempt.portalHostEvidence }),
-                reason = finalRejectedReason.name
-            )
+            finalRejectedReason = if (probeDecision.shouldSave && !realInternetConfirmed) {
+                LastCardSaveRejectedReason.NO_SUCCESS_EVIDENCE
+            } else {
+                probeDecision.rejectedReason
+            }
         }
 
         val literalError = errorMessage
@@ -1081,17 +1079,35 @@ class SilentPortalLoginService :
             .ifBlank { capturedJsAlert }
 
         if (literalError.isNotBlank()) {
-            handleError(literalError, LoginFailureReason.UNKNOWN)
+            handleError(
+                message = literalError,
+                explicitReason = LoginFailureReason.UNKNOWN,
+                lastCardRejectedReason = finalRejectedReason,
+                rejectedPortalUrl = pageUrl
+            )
         } else {
-            val unverifiedReason = if (
-                finalRejectedReason == LastCardSaveRejectedReason.LOGIN_INPUT_STILL_VISIBLE ||
-                finalRejectedReason == LastCardSaveRejectedReason.NO_SUCCESS_EVIDENCE
-            ) {
-                LoginFailureReason.UNVERIFIED_AFTER_SUBMIT
-            } else {
-                LoginFailureReason.UNKNOWN
+            val classifiedFromBody = bodySnippet.takeIf { it.isNotBlank() }?.let {
+                PortalErrorClassifier.classifyFailure(
+                    explicitReason = LoginFailureReason.UNKNOWN,
+                    rawPortalMessage = it
+                )
             }
-            handleError("⚠️ لم يتم تسجيل الدخول، يرجى التحقق من الكرت أو الشبكة", unverifiedReason)
+            if (classifiedFromBody != null && classifiedFromBody.reason != LoginFailureReason.UNKNOWN) {
+                handleError(
+                    message = classifiedFromBody.sanitizedRawMessage.ifBlank { classifiedFromBody.userMessage },
+                    explicitReason = classifiedFromBody.reason,
+                    lastCardRejectedReason = finalRejectedReason,
+                    rejectedPortalUrl = pageUrl
+                )
+            } else {
+                handleError(
+                    message = bodySnippet.ifBlank { "unverified_after_submit" },
+                    explicitReason = LoginFailureReason.UNVERIFIED_AFTER_SUBMIT,
+                    userMessageOverride = "تعذر تأكيد نجاح الدخول",
+                    lastCardRejectedReason = finalRejectedReason,
+                    rejectedPortalUrl = pageUrl
+                )
+            }
         }
     }
 
@@ -1103,27 +1119,6 @@ class SilentPortalLoginService :
         successEvidence: LastCardSuccessEvidence = LastCardSuccessEvidence.UNKNOWN,
         inspectorSucceeded: Boolean = true
     ) {
-        if (isTerminalState) {
-            SilentLoginAttemptShadowBridge.onTerminalCallbackIgnored(
-                context = applicationContext,
-                handle = currentShadowHandle,
-                stage = "handle_success"
-            )
-            return
-        }
-        isTerminalState = true
-        sessionObserverJob?.cancel()
-        timeoutJob?.cancel()
-        reloadFlowJob?.cancel()
-        retryInjectJob?.cancel()
-
-        val hasBalanceInfo = balanceText.isNotBlank() || timeLeftText.isNotBlank()
-        val successTitle = if (hasBalanceInfo) {
-            "✅ تم الاتصال بالشبكة"
-        } else {
-            "✅ تم الاتصال بالشبكة بنجاح"
-        }
-
         val attempt = currentAttemptSnapshot ?: freezeAttemptSnapshot(
             context = applicationContext,
             attemptId = attemptSeq,
@@ -1134,7 +1129,25 @@ class SilentPortalLoginService :
         val shadowHandle = currentShadowHandle
         val boundSeq = attemptSeq
 
-        SilentLoginAttemptShadowBridge.onSuccessObserved(
+        val hasStatusDomEvidence = lastObservedHasStatusDom ||
+            successEvidence == LastCardSuccessEvidence.STATUS_PAGE
+        val hasLogoutEvidence = lastObservedHasLogoutControl ||
+            successEvidence == LastCardSuccessEvidence.LOGOUT_CONTROL
+        val hasBalanceEvidence = lastObservedHasBalanceData ||
+            successEvidence == LastCardSuccessEvidence.BALANCE_DATA ||
+            balanceText.isNotBlank() ||
+            timeLeftText.isNotBlank()
+        val isStatusUrlEvidence = lastObservedIsKnownSuccessUrl ||
+            WifiPortalHelper.isBalanceOrStatusUrl(portalUrl)
+        val internetEvidence = lastObservedInternetCheckPassed ?: if (
+            successEvidence == LastCardSuccessEvidence.INTERNET_ACCESS
+        ) {
+            true
+        } else {
+            null
+        }
+
+        val transition = SilentLoginAttemptShadowBridge.commitOfficialSuccess(
             context = applicationContext,
             handle = shadowHandle,
             currentServiceAttemptSeq = boundSeq,
@@ -1142,155 +1155,32 @@ class SilentPortalLoginService :
             balanceText = balanceText,
             timeLeftText = timeLeftText,
             statusDetails = statusDetails,
-            hasStatusPageDom = lastObservedHasStatusDom || successEvidence == LastCardSuccessEvidence.STATUS_PAGE,
-            hasLogoutControl = lastObservedHasLogoutControl || successEvidence == LastCardSuccessEvidence.LOGOUT_CONTROL,
-            hasBalanceData = lastObservedHasBalanceData || successEvidence == LastCardSuccessEvidence.BALANCE_DATA,
-            isKnownSuccessUrl = lastObservedIsKnownSuccessUrl || WifiPortalHelper.isBalanceOrStatusUrl(portalUrl),
-            internetCheckPassed = lastObservedInternetCheckPassed ?: if (
-                successEvidence == LastCardSuccessEvidence.INTERNET_ACCESS
-            ) {
-                true
-            } else {
-                null
-            },
+            hasStatusPageDom = hasStatusDomEvidence,
+            hasLogoutControl = hasLogoutEvidence,
+            hasBalanceData = hasBalanceEvidence,
+            isKnownSuccessUrl = isStatusUrlEvidence,
+            internetCheckPassed = internetEvidence,
             cardCodeToRedact = fixedCode
         )
-
-        val app = KartiApplication.fromOrNull(applicationContext)
-
-        CardDispatchCoordinator.updateSilentLoginState(
-            SilentLoginState.Success(
-                code = fixedCode,
-                networkName = attempt.latestResolvedSsid.ifBlank { attempt.fixedSsid },
-                balanceText = balanceText,
-                timeLeftText = timeLeftText,
-                statusDetails = statusDetails
-            )
-        )
-        stopService(Intent(this, OverlayBubbleService::class.java))
-        startSilentForeground(successTitle)
-
-        saveAndFinalizeJob?.cancel()
-        saveAndFinalizeJob = lifecycleScope.launch {
-            val saveOutcome = commitLastCardForConfirmedAttemptAsync(
-                context = applicationContext,
-                attempt = attempt,
-                portalUrl = portalUrl,
-                successEvidence = successEvidence
-            )
-            if (boundSeq != attemptSeq) return@launch
-
-            val confirmedSsid = saveOutcome.ssid.ifBlank {
-                attempt.latestResolvedSsid.ifBlank { attempt.fixedSsid }
-            }
-            val confirmedProviderKey = saveOutcome.providerKey.ifBlank { attempt.fixedProviderKey }
-            if (confirmedSsid.isNotBlank()) {
-                activeNetworkName = confirmedSsid
-            }
-
-            app?.silentLoginShadowDiagnosticStore?.recordBalanceObservation(
-                balanceText = balanceText,
-                timeLeftText = timeLeftText,
-                loginMode = com.example.session.LoginMode.SILENT.name,
-                attemptId = shadowHandle?.shadowAttemptId ?: "-",
-                sessionId = attempt.fixedSessionId.ifBlank { "-" },
-                ssid = confirmedSsid,
-                providerKey = confirmedProviderKey,
-                portalHost = portalUrl,
-                cardCodeToRedact = fixedCode,
-                notAvailableReason = if (!inspectorSucceeded) {
-                    com.example.session.diagnostics.SilentLoginShadowDiagnosticStore.REASON_BALANCE_TIMEOUT_OR_PARSE_FAILURE
-                } else {
-                    com.example.session.diagnostics.SilentLoginShadowDiagnosticStore.REASON_PAGE_LACKS_BALANCE_FIELDS
-                }
-            )
-
-            if (saveOutcome.saved && confirmedSsid.isNotBlank()) {
-                CardDispatchCoordinator.markPortalLoginSuccess(
-                    context = applicationContext,
-                    code = fixedCode,
-                    confirmedNetworkName = confirmedSsid
-                )
-            } else {
-                CardDispatchCoordinator.clearPendingCode()
-            }
-
-            CardDispatchCoordinator.updateSilentLoginState(
-                SilentLoginState.Success(
-                    code = fixedCode,
-                    networkName = confirmedSsid,
-                    balanceText = balanceText,
-                    timeLeftText = timeLeftText,
-                    statusDetails = statusDetails
-                )
-            )
-
-            app?.settingsDataStore?.saveLastBalanceInfo(
-                balanceText = balanceText,
-                timeLeftText = timeLeftText,
-                networkName = confirmedSsid,
-                cardCode = fixedCode
-            )
-
-            PortalSuccessNotificationHelper.postSuccessNotification(
-                context = this@SilentPortalLoginService,
-                title = successTitle,
-                balanceText = balanceText,
-                timeLeftText = timeLeftText,
-                networkName = confirmedSsid,
-                cardCode = fixedCode,
-                source = PortalSuccessNotificationHelper.NotificationSource.SILENT
-            )
-
-            val vibrate = app?.settingsDataStore?.settingsFlow?.first()?.vibrationEnabled ?: true
-            if (vibrate) {
-                PermissionHelper.triggerSuccessVibration(this@SilentPortalLoginService)
-            }
-            if (!PermissionHelper.isOverlayGranted(this@SilentPortalLoginService)) {
-                val toastMsg = buildString {
-                    append(successTitle)
-                    if (balanceText.isNotBlank()) {
-                        append("\n📦 رصيدك الحالي: ")
-                        append(balanceText)
-                    }
-                    if (timeLeftText.isNotBlank()) {
-                        append("\n⏳ الصلاحية المتبقية: ")
-                        append(timeLeftText)
-                    }
-                }
-                Toast.makeText(
-                    this@SilentPortalLoginService,
-                    toastMsg,
-                    Toast.LENGTH_LONG
-                ).show()
-            }
-            autoFinishJob?.cancel()
-            autoFinishJob = launch {
-                delay(SUCCESS_DISMISS_DELAY_MS)
-                CardDispatchCoordinator.clearSilentLoginState()
-                stopSelf()
-            }
+        if (!transition.accepted || transition.attempt == null || transition.result == null) {
+            return
         }
+
+        dispatchOfficialResultSideEffects(
+            officialAttempt = transition.attempt,
+            officialResult = transition.result,
+            serviceAttempt = attempt,
+            boundSeq = boundSeq,
+            portalUrl = portalUrl,
+            successEvidence = successEvidence,
+            inspectorSucceeded = inspectorSucceeded
+        )
     }
 
     internal fun handleAlreadyAuthenticated(
         check: AlreadyAuthenticatedCheckResult,
         inspectorSucceeded: Boolean = true
     ) {
-        if (isTerminalState) {
-            SilentLoginAttemptShadowBridge.onTerminalCallbackIgnored(
-                context = applicationContext,
-                handle = currentShadowHandle,
-                stage = "handle_already_authenticated"
-            )
-            return
-        }
-        isTerminalState = true
-        sessionObserverJob?.cancel()
-        timeoutJob?.cancel()
-        reloadFlowJob?.cancel()
-        retryInjectJob?.cancel()
-
         val attempt = currentAttemptSnapshot ?: freezeAttemptSnapshot(
             context = applicationContext,
             attemptId = attemptSeq,
@@ -1302,46 +1192,7 @@ class SilentPortalLoginService :
         val boundSeq = attemptSeq
         val portalUrl = check.pageUrl.ifBlank { currentUrl }
 
-        val resolvedIdentity = LastCardByProviderStore.resolveLastCardIdentity(
-            context = applicationContext,
-            attempt.latestResolvedSsid.ifBlank { attempt.fixedSsid },
-            allowDetectedCoordinatorFallback = true,
-            allowAttemptCandidatesWhenDisconnected = false,
-            portalUrlHint = portalUrl
-        )
-        val resolvedSsid = resolvedIdentity.ssid.ifBlank {
-            attempt.latestResolvedSsid.ifBlank { attempt.fixedSsid }
-        }
-        val resolvedProvider = resolvedIdentity.providerKey.ifBlank { attempt.fixedProviderKey }
-        val resolvedHostEvidence = resolvedIdentity.portalHostEvidence.ifBlank {
-            NetworkIdentityNormalizer.extractPortalHostForEvidence(portalUrl)
-        }
-        if (resolvedSsid.isNotBlank()) {
-            activeNetworkName = resolvedSsid
-        }
-
-        val hasBalanceInfo = check.balanceText.isNotBlank() || check.timeLeftText.isNotBlank()
-        val successTitle = "✅ أنت مسجل دخول بالفعل على هذه الشبكة"
-
-        // Strict no-save rule: never save Last Card or call markPortalLoginSuccess when submit did not occur.
-        CardDispatchCoordinator.clearPendingCode()
-
-        LastCardDiagnosticStore.getInstance(applicationContext).recordSaveSkippedAlreadyAuthenticatedNoSubmit(
-            ssid = resolvedSsid,
-            providerKey = resolvedProvider,
-            identitySource = if (resolvedIdentity.source != LastCardIdentitySource.NONE) {
-                resolvedIdentity.source
-            } else {
-                attempt.identitySource
-            },
-            storedKey = resolvedProvider.takeIf { it.isNotBlank() }
-                ?.let { LastCardByProviderStore.codeKey(it) }.orEmpty(),
-            maskedCode = LastCardByProviderStore.maskCardCode(fixedCode),
-            networkSessionProviderKey = resolvedIdentity.networkSessionProviderKey,
-            portalHostEvidence = resolvedHostEvidence
-        )
-
-        SilentLoginAttemptShadowBridge.onAlreadyAuthenticatedObserved(
+        val transition = SilentLoginAttemptShadowBridge.commitOfficialAlreadyAuthenticated(
             context = applicationContext,
             handle = shadowHandle,
             currentServiceAttemptSeq = boundSeq,
@@ -1356,38 +1207,457 @@ class SilentPortalLoginService :
             internetCheckPassed = check.internetCheckPassed,
             cardCodeToRedact = fixedCode
         )
+        if (!transition.accepted || transition.attempt == null || transition.result == null) {
+            return
+        }
 
-        val app = KartiApplication.fromOrNull(applicationContext)
-        CardDispatchCoordinator.updateSilentLoginState(
-            SilentLoginState.Success(
-                code = "",
-                networkName = resolvedSsid,
-                balanceText = check.balanceText,
-                timeLeftText = check.timeLeftText,
-                statusDetails = check.statusDetails,
-                alreadyAuthenticated = true
+        dispatchOfficialResultSideEffects(
+            officialAttempt = transition.attempt,
+            officialResult = transition.result,
+            serviceAttempt = attempt,
+            boundSeq = boundSeq,
+            portalUrl = portalUrl,
+            alreadyAuthCheck = check,
+            inspectorSucceeded = inspectorSucceeded
+        )
+    }
+
+    internal fun handleError(
+        message: String,
+        explicitReason: LoginFailureReason = LoginFailureReason.UNKNOWN,
+        userMessageOverride: String? = null,
+        lastCardRejectedReason: LastCardSaveRejectedReason? = null,
+        rejectedPortalUrl: String = currentUrl
+    ) {
+        val attempt = currentAttemptSnapshot
+        val boundSeq = attemptSeq
+        val shadowHandle = currentShadowHandle
+        val fixedCode = attempt?.fixedCardCode ?: activeCode
+        val portalUrl = rejectedPortalUrl.ifBlank { currentUrl }
+
+        val transition = SilentLoginAttemptShadowBridge.commitOfficialFailure(
+            context = applicationContext,
+            handle = shadowHandle,
+            currentServiceAttemptSeq = boundSeq,
+            explicitReason = explicitReason,
+            rawPortalMessage = message,
+            userMessageOverride = userMessageOverride,
+            portalUrlOrHost = portalUrl,
+            internetCheckPassed = lastObservedInternetCheckPassed,
+            cardCodeToRedact = fixedCode
+        )
+        if (!transition.accepted || transition.attempt == null || transition.result == null) {
+            return
+        }
+
+        dispatchOfficialResultSideEffects(
+            officialAttempt = transition.attempt,
+            officialResult = transition.result,
+            serviceAttempt = attempt,
+            boundSeq = boundSeq,
+            portalUrl = portalUrl,
+            lastCardRejectedReason = lastCardRejectedReason
+        )
+    }
+
+    private fun dispatchOfficialResultSideEffects(
+        officialAttempt: LoginAttempt,
+        officialResult: LoginResult,
+        serviceAttempt: AttemptSnapshot?,
+        boundSeq: Long,
+        portalUrl: String,
+        successEvidence: LastCardSuccessEvidence = LastCardSuccessEvidence.UNKNOWN,
+        alreadyAuthCheck: AlreadyAuthenticatedCheckResult? = null,
+        inspectorSucceeded: Boolean = true,
+        lastCardRejectedReason: LastCardSaveRejectedReason? = null
+    ) {
+        if (!executedSideEffectAttemptIds.add(officialAttempt.attemptId)) {
+            SilentLoginAttemptShadowBridge.onTerminalCallbackIgnored(
+                context = applicationContext,
+                handle = currentShadowHandle,
+                stage = "side_effects_dedupe"
             )
-        )
-        stopService(Intent(this, OverlayBubbleService::class.java))
-        startSilentForeground(
-            if (hasBalanceInfo) {
-                "الجلسة نشطة — الرصيد: ${check.balanceText.ifBlank { check.timeLeftText }}"
-            } else {
-                "تم العثور على جلسة نشطة، لم يتم إدخال كرت جديد"
+            return
+        }
+
+        isTerminalState = true
+        sessionObserverJob?.cancel()
+        timeoutJob?.cancel()
+        reloadFlowJob?.cancel()
+        retryInjectJob?.cancel()
+
+        when (officialResult) {
+            is LoginResult.Success -> {
+                executeOfficialSuccessSideEffects(
+                    officialAttempt = officialAttempt,
+                    officialResult = officialResult,
+                    serviceAttempt = serviceAttempt ?: freezeAttemptSnapshot(
+                        context = applicationContext,
+                        attemptId = boundSeq,
+                        cardCode = activeCode,
+                        fallbackSsid = activeNetworkName
+                    ),
+                    boundSeq = boundSeq,
+                    portalUrl = portalUrl,
+                    successEvidence = successEvidence,
+                    inspectorSucceeded = inspectorSucceeded
+                )
             }
-        )
+
+            is LoginResult.AlreadyAuthenticated -> {
+                executeOfficialAlreadyAuthenticatedSideEffects(
+                    officialAttempt = officialAttempt,
+                    officialResult = officialResult,
+                    serviceAttempt = serviceAttempt ?: freezeAttemptSnapshot(
+                        context = applicationContext,
+                        attemptId = boundSeq,
+                        cardCode = activeCode,
+                        fallbackSsid = activeNetworkName
+                    ),
+                    boundSeq = boundSeq,
+                    portalUrl = portalUrl,
+                    check = alreadyAuthCheck,
+                    inspectorSucceeded = inspectorSucceeded
+                )
+            }
+
+            is LoginResult.Failure -> {
+                executeOfficialFailureSideEffects(
+                    officialAttempt = officialAttempt,
+                    officialResult = officialResult,
+                    serviceAttempt = serviceAttempt,
+                    boundSeq = boundSeq,
+                    portalUrl = portalUrl,
+                    lastCardRejectedReason = lastCardRejectedReason
+                )
+            }
+
+            is LoginResult.NeedsUserAction,
+            is LoginResult.Cancelled -> {
+                autoFinishJob?.cancel()
+                autoFinishJob = lifecycleScope.launch {
+                    delay(ERROR_DISMISS_DELAY_MS)
+                    if (boundSeq == attemptSeq) {
+                        CardDispatchCoordinator.clearSilentLoginState()
+                        stopSelf()
+                    }
+                }
+            }
+        }
+    }
+
+    private fun executeOfficialSuccessSideEffects(
+        officialAttempt: LoginAttempt,
+        officialResult: LoginResult.Success,
+        serviceAttempt: AttemptSnapshot,
+        boundSeq: Long,
+        portalUrl: String,
+        successEvidence: LastCardSuccessEvidence,
+        inspectorSucceeded: Boolean
+    ) {
+        val officialBalance = officialResult.balanceText.orEmpty()
+        val officialTimeLeft = officialResult.timeLeftText.orEmpty()
+        val hasBalanceInfo = officialBalance.isNotBlank() || officialTimeLeft.isNotBlank()
+        val effectiveStatusDetails = officialResult.statusDetails.orEmpty().ifBlank {
+            if (!hasBalanceInfo) BALANCE_NOT_AVAILABLE_AR else ""
+        }
+        val successTitle = if (hasBalanceInfo) {
+            "✅ تم الاتصال بالشبكة"
+        } else {
+            "✅ تم الاتصال بالشبكة بنجاح"
+        }
+        val fixedCode = serviceAttempt.fixedCardCode
+        val initialSsid = serviceAttempt.latestResolvedSsid
+            .ifBlank { serviceAttempt.fixedSsid }
+            .ifBlank { officialResult.ssid }
+        val app = KartiApplication.fromOrNull(applicationContext)
+
+        if (boundSeq == attemptSeq) {
+            CardDispatchCoordinator.updateSilentLoginState(
+                SilentLoginState.Success(
+                    code = fixedCode,
+                    networkName = initialSsid,
+                    balanceText = officialBalance,
+                    timeLeftText = officialTimeLeft,
+                    statusDetails = effectiveStatusDetails
+                )
+            )
+            stopService(Intent(this, OverlayBubbleService::class.java))
+            startSilentForeground(successTitle)
+        }
 
         saveAndFinalizeJob?.cancel()
         saveAndFinalizeJob = lifecycleScope.launch {
-            if (boundSeq != attemptSeq) return@launch
+            val hasStrongEvidence = officialResult.evidences.any {
+                it in LoginAttemptManager.STRONG_SUCCESS_EVIDENCES
+            }
+            val canAttemptSave = officialAttempt.submitClicked &&
+                officialAttempt.submittedAt != null &&
+                !officialAttempt.alreadyAuthenticated &&
+                hasStrongEvidence &&
+                fixedCode.isNotBlank()
 
-            if (hasBalanceInfo || check.hasStatusPage || check.hasLogoutControl) {
+            val saveOutcomeResult: Result<SaveLastCardOutcome> = if (canAttemptSave) {
+                runCatching {
+                    commitLastCardForConfirmedAttemptAsync(
+                        context = applicationContext,
+                        attempt = serviceAttempt,
+                        portalUrl = portalUrl,
+                        successEvidence = successEvidence
+                    )
+                }
+            } else {
+                Result.success(
+                    SaveLastCardOutcome(
+                        status = LastCardSaveResultStatus.SKIPPED,
+                        providerKey = serviceAttempt.fixedProviderKey,
+                        ssid = initialSsid,
+                        skipReason = "preconditions_not_met",
+                        rejectedReason = when {
+                            fixedCode.isBlank() -> LastCardSaveRejectedReason.NO_CARD_CODE
+                            !officialAttempt.submitClicked ||
+                                officialAttempt.submittedAt == null ||
+                                officialAttempt.alreadyAuthenticated ->
+                                LastCardSaveRejectedReason.ALREADY_AUTHENTICATED_WITHOUT_SUBMIT
+                            else -> LastCardSaveRejectedReason.NO_SUCCESS_EVIDENCE
+                        }
+                    )
+                )
+            }
+
+            val saveOutcome = saveOutcomeResult.getOrNull()
+            val saveStatusLabel = when {
+                saveOutcomeResult.isFailure -> "FAILED"
+                saveOutcome != null -> saveOutcome.status.name
+                else -> "FAILED"
+            }
+            val saveReasonLabel = when {
+                saveOutcomeResult.isFailure ->
+                    saveOutcomeResult.exceptionOrNull()?.javaClass?.simpleName ?: "commit_exception"
+                saveOutcome != null ->
+                    saveOutcome.skipReason ?: saveOutcome.rejectedReason.name.takeIf { it != "NONE" }
+                else -> "commit_failed"
+            }
+
+            SilentLoginAttemptShadowBridge.onLastCardSaveOutcome(
+                context = applicationContext,
+                attemptId = officialAttempt.attemptId,
+                outcomeStatus = saveStatusLabel,
+                reason = saveReasonLabel,
+                portalUrlOrHost = portalUrl,
+                cardCodeToRedact = fixedCode
+            )
+
+            val confirmedSsid = saveOutcome?.ssid.orEmpty()
+                .ifBlank { initialSsid }
+            val confirmedProviderKey = saveOutcome?.providerKey.orEmpty()
+                .ifBlank { serviceAttempt.fixedProviderKey }
+                .ifBlank { officialResult.providerKey }
+            if (boundSeq == attemptSeq && confirmedSsid.isNotBlank()) {
+                activeNetworkName = confirmedSsid
+            }
+
+            app?.silentLoginShadowDiagnosticStore?.recordBalanceObservation(
+                balanceText = officialBalance,
+                timeLeftText = officialTimeLeft,
+                loginMode = com.example.session.LoginMode.SILENT.name,
+                attemptId = officialAttempt.attemptId,
+                sessionId = serviceAttempt.fixedSessionId.ifBlank { officialAttempt.sessionId },
+                ssid = confirmedSsid,
+                providerKey = confirmedProviderKey,
+                portalHost = portalUrl,
+                cardCodeToRedact = fixedCode,
+                notAvailableReason = if (!inspectorSucceeded) {
+                    SilentLoginShadowDiagnosticStore.REASON_BALANCE_TIMEOUT_OR_PARSE_FAILURE
+                } else {
+                    SilentLoginShadowDiagnosticStore.REASON_PAGE_LACKS_BALANCE_FIELDS
+                }
+            )
+
+            if (saveOutcome?.saved == true && confirmedSsid.isNotBlank()) {
+                CardDispatchCoordinator.markPortalLoginSuccess(
+                    context = applicationContext,
+                    code = fixedCode,
+                    confirmedNetworkName = confirmedSsid
+                )
+            } else {
+                CardDispatchCoordinator.clearPendingCode()
+            }
+
+            if (boundSeq == attemptSeq) {
+                CardDispatchCoordinator.updateSilentLoginState(
+                    SilentLoginState.Success(
+                        code = fixedCode,
+                        networkName = confirmedSsid,
+                        balanceText = officialBalance,
+                        timeLeftText = officialTimeLeft,
+                        statusDetails = effectiveStatusDetails
+                    )
+                )
+            }
+
+            // Never persist fake, stale, or blank balance when the portal didn't expose one.
+            if (hasBalanceInfo) {
+                app?.settingsDataStore?.saveLastBalanceInfo(
+                    balanceText = officialBalance,
+                    timeLeftText = officialTimeLeft,
+                    networkName = confirmedSsid,
+                    cardCode = fixedCode
+                )
+            }
+
+            PortalSuccessNotificationHelper.postSuccessNotification(
+                context = this@SilentPortalLoginService,
+                title = successTitle,
+                balanceText = officialBalance,
+                timeLeftText = officialTimeLeft,
+                networkName = confirmedSsid,
+                cardCode = fixedCode,
+                source = PortalSuccessNotificationHelper.NotificationSource.SILENT
+            )
+
+            val vibrate = app?.settingsDataStore?.settingsFlow?.first()?.vibrationEnabled ?: true
+            if (vibrate) {
+                PermissionHelper.triggerSuccessVibration(this@SilentPortalLoginService)
+            }
+            if (!PermissionHelper.isOverlayGranted(this@SilentPortalLoginService)) {
+                val toastMsg = buildString {
+                    append(successTitle)
+                    if (officialBalance.isNotBlank()) {
+                        append("\n📦 رصيدك الحالي: ")
+                        append(officialBalance)
+                    }
+                    if (officialTimeLeft.isNotBlank()) {
+                        append("\n⏳ الصلاحية المتبقية: ")
+                        append(officialTimeLeft)
+                    }
+                    if (!hasBalanceInfo) {
+                        append('\n')
+                        append(BALANCE_NOT_AVAILABLE_AR)
+                    }
+                }
+                Toast.makeText(
+                    this@SilentPortalLoginService,
+                    toastMsg,
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+
+            SilentLoginAttemptShadowBridge.onSideEffectsExecuted(
+                context = applicationContext,
+                attemptId = officialAttempt.attemptId
+            )
+
+            autoFinishJob?.cancel()
+            autoFinishJob = launch {
+                delay(SUCCESS_DISMISS_DELAY_MS)
+                if (boundSeq == attemptSeq) {
+                    CardDispatchCoordinator.clearSilentLoginState()
+                    stopSelf()
+                }
+            }
+        }
+    }
+
+    private fun executeOfficialAlreadyAuthenticatedSideEffects(
+        officialAttempt: LoginAttempt,
+        officialResult: LoginResult.AlreadyAuthenticated,
+        serviceAttempt: AttemptSnapshot,
+        boundSeq: Long,
+        portalUrl: String,
+        check: AlreadyAuthenticatedCheckResult?,
+        inspectorSucceeded: Boolean
+    ) {
+        val fixedCode = serviceAttempt.fixedCardCode
+        val resolvedIdentity = LastCardByProviderStore.resolveLastCardIdentity(
+            context = applicationContext,
+            serviceAttempt.latestResolvedSsid.ifBlank { serviceAttempt.fixedSsid },
+            allowDetectedCoordinatorFallback = true,
+            allowAttemptCandidatesWhenDisconnected = false,
+            portalUrlHint = portalUrl
+        )
+        val resolvedSsid = resolvedIdentity.ssid
+            .ifBlank { serviceAttempt.latestResolvedSsid.ifBlank { serviceAttempt.fixedSsid } }
+            .ifBlank { officialResult.ssid }
+        val resolvedProvider = resolvedIdentity.providerKey
+            .ifBlank { serviceAttempt.fixedProviderKey }
+            .ifBlank { officialResult.providerKey }
+        val resolvedHostEvidence = resolvedIdentity.portalHostEvidence.ifBlank {
+            NetworkIdentityNormalizer.extractPortalHostForEvidence(portalUrl)
+        }
+        if (boundSeq == attemptSeq && resolvedSsid.isNotBlank()) {
+            activeNetworkName = resolvedSsid
+        }
+
+        val officialBalance = officialResult.balanceText.orEmpty()
+        val officialTimeLeft = officialResult.timeLeftText.orEmpty()
+        val officialDetails = officialResult.statusDetails.orEmpty()
+        val hasBalanceInfo = officialBalance.isNotBlank() || officialTimeLeft.isNotBlank()
+        val successTitle = "✅ أنت مسجل دخول بالفعل على هذه الشبكة"
+
+        // Strict no-save rule: never save Last Card or call markPortalLoginSuccess when submit did not occur.
+        CardDispatchCoordinator.clearPendingCode()
+
+        LastCardDiagnosticStore.getInstance(applicationContext).recordSaveSkippedAlreadyAuthenticatedNoSubmit(
+            ssid = resolvedSsid,
+            providerKey = resolvedProvider,
+            identitySource = if (resolvedIdentity.source != LastCardIdentitySource.NONE) {
+                resolvedIdentity.source
+            } else {
+                serviceAttempt.identitySource
+            },
+            storedKey = resolvedProvider.takeIf { it.isNotBlank() }
+                ?.let { LastCardByProviderStore.codeKey(it) }.orEmpty(),
+            maskedCode = LastCardByProviderStore.maskCardCode(fixedCode),
+            networkSessionProviderKey = resolvedIdentity.networkSessionProviderKey,
+            portalHostEvidence = resolvedHostEvidence
+        )
+        SilentLoginAttemptShadowBridge.onLastCardSaveOutcome(
+            context = applicationContext,
+            attemptId = officialAttempt.attemptId,
+            outcomeStatus = "SKIPPED",
+            reason = LastCardByProviderStore.SKIP_REASON_ALREADY_AUTHENTICATED_NO_SUBMIT,
+            portalUrlOrHost = portalUrl,
+            cardCodeToRedact = fixedCode
+        )
+
+        val app = KartiApplication.fromOrNull(applicationContext)
+        if (boundSeq == attemptSeq) {
+            CardDispatchCoordinator.updateSilentLoginState(
+                SilentLoginState.Success(
+                    code = "",
+                    networkName = resolvedSsid,
+                    balanceText = officialBalance,
+                    timeLeftText = officialTimeLeft,
+                    statusDetails = officialDetails,
+                    alreadyAuthenticated = true
+                )
+            )
+            stopService(Intent(this, OverlayBubbleService::class.java))
+            startSilentForeground(
+                if (hasBalanceInfo) {
+                    "الجلسة نشطة — الرصيد: ${officialBalance.ifBlank { officialTimeLeft }}"
+                } else {
+                    "تم العثور على جلسة نشطة، لم يتم إدخال كرت جديد"
+                }
+            )
+        }
+
+        saveAndFinalizeJob?.cancel()
+        saveAndFinalizeJob = lifecycleScope.launch {
+            val hasStatusOrLogout = (check?.hasStatusPage == true) ||
+                (check?.hasLogoutControl == true) ||
+                officialResult.evidences.any {
+                    it == LoginVerificationEvidence.ALREADY_AUTHENTICATED_STATUS_PAGE ||
+                        it == LoginVerificationEvidence.ALREADY_AUTHENTICATED_LOGOUT_CONTROL
+                }
+            if (hasBalanceInfo || hasStatusOrLogout) {
                 app?.silentLoginShadowDiagnosticStore?.recordBalanceObservation(
-                    balanceText = check.balanceText,
-                    timeLeftText = check.timeLeftText,
+                    balanceText = officialBalance,
+                    timeLeftText = officialTimeLeft,
                     loginMode = com.example.session.LoginMode.SILENT.name,
-                    attemptId = shadowHandle?.shadowAttemptId ?: "-",
-                    sessionId = attempt.fixedSessionId.ifBlank { resolvedIdentity.sessionId.ifBlank { "-" } },
+                    attemptId = officialAttempt.attemptId,
+                    sessionId = serviceAttempt.fixedSessionId.ifBlank { resolvedIdentity.sessionId.ifBlank { officialAttempt.sessionId } },
                     ssid = resolvedSsid,
                     providerKey = resolvedProvider,
                     portalHost = portalUrl,
@@ -1402,8 +1672,8 @@ class SilentPortalLoginService :
 
             if (hasBalanceInfo) {
                 app?.settingsDataStore?.saveLastBalanceInfo(
-                    balanceText = check.balanceText,
-                    timeLeftText = check.timeLeftText,
+                    balanceText = officialBalance,
+                    timeLeftText = officialTimeLeft,
                     networkName = resolvedSsid,
                     cardCode = ""
                 )
@@ -1412,8 +1682,8 @@ class SilentPortalLoginService :
             PortalSuccessNotificationHelper.postSuccessNotification(
                 context = this@SilentPortalLoginService,
                 title = successTitle,
-                balanceText = check.balanceText,
-                timeLeftText = check.timeLeftText,
+                balanceText = officialBalance,
+                timeLeftText = officialTimeLeft,
                 networkName = resolvedSsid,
                 cardCode = "",
                 source = PortalSuccessNotificationHelper.NotificationSource.SILENT,
@@ -1428,13 +1698,13 @@ class SilentPortalLoginService :
                 val toastMsg = buildString {
                     append(successTitle)
                     append("\nتم العثور على جلسة نشطة، لم يتم إدخال كرت جديد")
-                    if (check.balanceText.isNotBlank()) {
+                    if (officialBalance.isNotBlank()) {
                         append("\n📦 رصيدك الحالي: ")
-                        append(check.balanceText)
+                        append(officialBalance)
                     }
-                    if (check.timeLeftText.isNotBlank()) {
+                    if (officialTimeLeft.isNotBlank()) {
                         append("\n⏳ الصلاحية المتبقية: ")
-                        append(check.timeLeftText)
+                        append(officialTimeLeft)
                     }
                 }
                 Toast.makeText(
@@ -1443,57 +1713,90 @@ class SilentPortalLoginService :
                     Toast.LENGTH_LONG
                 ).show()
             }
+
+            SilentLoginAttemptShadowBridge.onSideEffectsExecuted(
+                context = applicationContext,
+                attemptId = officialAttempt.attemptId
+            )
+
             autoFinishJob?.cancel()
             autoFinishJob = launch {
                 delay(SUCCESS_DISMISS_DELAY_MS)
-                CardDispatchCoordinator.clearSilentLoginState()
-                stopSelf()
+                if (boundSeq == attemptSeq) {
+                    CardDispatchCoordinator.clearSilentLoginState()
+                    stopSelf()
+                }
             }
         }
     }
 
-    private fun handleError(
-        message: String,
-        explicitReason: LoginFailureReason = LoginFailureReason.UNKNOWN
+    private fun executeOfficialFailureSideEffects(
+        officialAttempt: LoginAttempt,
+        officialResult: LoginResult.Failure,
+        serviceAttempt: AttemptSnapshot?,
+        boundSeq: Long,
+        portalUrl: String,
+        lastCardRejectedReason: LastCardSaveRejectedReason?
     ) {
-        if (isTerminalState) {
-            SilentLoginAttemptShadowBridge.onTerminalCallbackIgnored(
-                context = applicationContext,
-                handle = currentShadowHandle,
-                stage = "handle_error"
+        val fixedCode = serviceAttempt?.fixedCardCode?.ifBlank { activeCode } ?: activeCode
+        if (lastCardRejectedReason != null && serviceAttempt != null) {
+            LastCardDiagnosticStore.getInstance(applicationContext).recordSaveRejected(
+                ssid = serviceAttempt.fixedSsid,
+                providerKey = serviceAttempt.fixedProviderKey,
+                identitySource = serviceAttempt.identitySource,
+                storedKey = serviceAttempt.fixedProviderKey
+                    .takeIf { it.isNotBlank() }
+                    ?.let { LastCardByProviderStore.codeKey(it) }
+                    .orEmpty(),
+                maskedCode = LastCardByProviderStore.maskCardCode(fixedCode),
+                rejectedReason = lastCardRejectedReason,
+                portalHostEvidence = NetworkIdentityNormalizer.extractPortalHostForEvidence(
+                    portalUrl.ifBlank { serviceAttempt.portalHostEvidence }
+                ),
+                reason = lastCardRejectedReason.name
             )
-            return
         }
-        isTerminalState = true
-        timeoutJob?.cancel()
-        reloadFlowJob?.cancel()
-        retryInjectJob?.cancel()
 
-        SilentLoginAttemptShadowBridge.onFailureObserved(
+        SilentLoginAttemptShadowBridge.onLastCardSaveOutcome(
             context = applicationContext,
-            handle = currentShadowHandle,
-            currentServiceAttemptSeq = attemptSeq,
-            explicitReason = explicitReason,
-            rawPortalMessage = message,
-            portalUrlOrHost = currentUrl,
-            internetCheckPassed = lastObservedInternetCheckPassed,
-            cardCodeToRedact = activeCode
+            attemptId = officialAttempt.attemptId,
+            outcomeStatus = "SKIPPED",
+            reason = officialResult.reason.name,
+            portalUrlOrHost = portalUrl,
+            cardCodeToRedact = fixedCode
         )
 
-        CardDispatchCoordinator.updateSilentLoginState(
-            SilentLoginState.Error(code = activeCode, message = message)
-        )
-        startSilentForeground(message)
+        if (fixedCode.isNotBlank() && officialResult.reason in COPY_ON_FAILURE_REASONS) {
+            CardDispatchCoordinator.copyToClipboard(
+                this@SilentPortalLoginService,
+                fixedCode,
+                showToast = false
+            )
+        }
+
+        if (boundSeq == attemptSeq) {
+            CardDispatchCoordinator.updateSilentLoginState(
+                SilentLoginState.Error(code = fixedCode, message = officialResult.userMessage)
+            )
+            startSilentForeground(officialResult.userMessage)
+        }
 
         if (!PermissionHelper.isOverlayGranted(this)) {
-            Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+            Toast.makeText(this, officialResult.userMessage, Toast.LENGTH_LONG).show()
         }
+
+        SilentLoginAttemptShadowBridge.onSideEffectsExecuted(
+            context = applicationContext,
+            attemptId = officialAttempt.attemptId
+        )
 
         autoFinishJob?.cancel()
         autoFinishJob = lifecycleScope.launch {
             delay(ERROR_DISMISS_DELAY_MS)
-            CardDispatchCoordinator.clearSilentLoginState()
-            stopSelf()
+            if (boundSeq == attemptSeq) {
+                CardDispatchCoordinator.clearSilentLoginState()
+                stopSelf()
+            }
         }
     }
 
@@ -1560,6 +1863,14 @@ class SilentPortalLoginService :
         private const val LOGIN_TIMEOUT_MS = 25_000L
         private const val SUCCESS_DISMISS_DELAY_MS = 6_000L
         private const val ERROR_DISMISS_DELAY_MS = 6_000L
+        internal const val BALANCE_NOT_AVAILABLE_AR = "الرصيد غير متاح لهذه الجلسة"
+        private val COPY_ON_FAILURE_REASONS = setOf(
+            LoginFailureReason.SUBMIT_BUTTON_NOT_FOUND,
+            LoginFailureReason.FORM_NOT_FOUND,
+            LoginFailureReason.PORTAL_UNREACHABLE,
+            LoginFailureReason.TIMEOUT,
+            LoginFailureReason.UNVERIFIED_AFTER_SUBMIT
+        )
 
         internal fun freezeAttemptSnapshot(
             context: android.content.Context,
@@ -1918,8 +2229,7 @@ internal object PortalSuccessNotificationHelper {
             balanceText.isNotBlank() -> "📦 رصيدك الحالي: $balanceText"
             timeLeftText.isNotBlank() -> "⏳ الصلاحية المتبقية: $timeLeftText"
             alreadyAuthenticated -> "تم العثور على جلسة نشطة، لم يتم إدخال كرت جديد"
-            cleanCode.isNotBlank() -> "الكود: $cleanCode"
-            else -> "تم تسجيل الدخول بنجاح"
+            else -> "الرصيد غير متاح لهذه الجلسة"
         }
 
         val expandedBody = buildString {
@@ -1935,6 +2245,9 @@ internal object PortalSuccessNotificationHelper {
                 if (isNotEmpty()) append('\n')
                 append("⏳ الصلاحية المتبقية: ")
                 append(timeLeftText)
+            }
+            if (!alreadyAuthenticated && balanceText.isBlank() && timeLeftText.isBlank()) {
+                append("الرصيد غير متاح لهذه الجلسة")
             }
             if (cleanNet.isNotBlank()) {
                 if (isNotEmpty()) append('\n')

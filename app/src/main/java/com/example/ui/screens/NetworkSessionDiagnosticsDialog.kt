@@ -493,17 +493,23 @@ fun NetworkSessionDiagnosticsDialog(
 
                         DiagnosticsTab.LOGIN_ATTEMPT -> {
                             item(key = "login_attempt_shadow_banner") {
+                                val isOfficialControl = silentLoginSnapshot.controlsLogin
+                                val bannerColor = if (isOfficialControl) EmeraldPrimary else AmberWarning
                                 Surface(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .border(1.dp, AmberWarning.copy(alpha = 0.45f), RoundedCornerShape(12.dp)),
+                                        .border(1.dp, bannerColor.copy(alpha = 0.45f), RoundedCornerShape(12.dp)),
                                     shape = RoundedCornerShape(12.dp),
-                                    color = AmberWarning.copy(alpha = 0.14f)
+                                    color = bannerColor.copy(alpha = 0.14f)
                                 ) {
                                     Text(
-                                        text = "هذه البيانات للمراقبة فقط ولا تتحكم حالياً في نتيجة تسجيل الدخول.",
+                                        text = if (isOfficialControl) {
+                                            "المصدر الرسمي لنتيجة الدخول الصامت: LoginAttemptManager (المعاينة لا تزال في Shadow Mode)."
+                                        } else {
+                                            "هذه البيانات للمراقبة فقط ولا تتحكم حالياً في نتيجة تسجيل الدخول."
+                                        },
                                         style = MaterialTheme.typography.bodySmall,
-                                        color = AmberWarning,
+                                        color = bannerColor,
                                         fontWeight = FontWeight.Medium,
                                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
                                     )
@@ -960,7 +966,11 @@ private fun SilentLoginShadowSnapshotCard(
             verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             Text(
-                text = "لقطة محاولة الدخول (Shadow Mode)",
+                text = if (snapshot.controlsLogin) {
+                    "لقطة محاولة الدخول (Official Control)"
+                } else {
+                    "لقطة محاولة الدخول (Shadow Mode)"
+                },
                 style = MaterialTheme.typography.titleMedium,
                 color = EmeraldPrimary,
                 fontWeight = FontWeight.Bold
@@ -968,6 +978,7 @@ private fun SilentLoginShadowSnapshotCard(
 
             SnapshotRow("وضع المراقبة", snapshot.monitoringMode)
             SnapshotRow("يتحكم في الدخول", if (snapshot.controlsLogin) "نعم" else "لا")
+            SnapshotRow("Official result source", snapshot.officialResultSource.ifBlank { "-" })
             SnapshotRow("Attempt ID (مختصر)", snapshot.shortAttemptId.ifBlank { "-" })
             SnapshotRow("Session ID (مختصر)", snapshot.shortSessionId.ifBlank { "-" })
             SnapshotRow("SSID", snapshot.ssid.ifBlank { "غير متاح" })
@@ -1003,6 +1014,16 @@ private fun SilentLoginShadowSnapshotCard(
             SnapshotRow("Already authenticated", if (snapshot.alreadyAuthenticated) "نعم" else "لا")
             SnapshotRow("Card submitted", if (snapshot.submitClicked) "نعم" else "لا")
             SnapshotRow("Should save last card", if (snapshot.shouldSaveLastCard) "نعم" else "لا")
+            SnapshotRow("Save last card result", snapshot.saveLastCardResult.ifBlank { "-" })
+            SnapshotRow("Balance source", snapshot.balanceSource.ifBlank { "-" })
+            SnapshotRow(
+                "Final side effects executed",
+                if (snapshot.finalSideEffectsExecuted) "نعم" else "لا"
+            )
+            SnapshotRow(
+                "Duplicate terminal callbacks ignored",
+                snapshot.duplicateTerminalCallbacksIgnored.toString()
+            )
             SnapshotRow("Reason", snapshot.reason.ifBlank { "-" })
             SnapshotRow("Balance (منقح)", snapshot.balanceSummary.ifBlank { "-" })
             SnapshotRow("Card (مخفي)", snapshot.maskedCardCode.ifBlank { "-" })
@@ -1028,6 +1049,7 @@ private fun SilentLoginShadowEventCard(
         SilentLoginShadowEventType.BALANCE_NOT_AVAILABLE,
         SilentLoginShadowEventType.SHADOW_SKIPPED -> AmberWarning
         SilentLoginShadowEventType.FAILURE_OBSERVED,
+        SilentLoginShadowEventType.LAST_CARD_SAVE_FAILED,
         SilentLoginShadowEventType.CANCELLED_OBSERVED,
         SilentLoginShadowEventType.SHADOW_ERROR_CONTAINED -> MaterialTheme.colorScheme.error
         else -> CyanSecondary
